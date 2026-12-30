@@ -38,6 +38,7 @@ export function findResumeChapter(chapters, entry) {
 export function ContinueScreen() {
   const ui = useUI();
   const entries = getAllProgress();
+  const { setOpeningReader } = ui;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const activeRequest = useRef(null);
@@ -47,20 +48,25 @@ export function ContinueScreen() {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      setOpeningReader?.(false);
       const request = activeRequest.current;
       activeRequest.current = null;
       request?.ctrl.abort();
     };
-  }, []);
+  }, [setOpeningReader]);
 
   const open = async (entry) => {
     if (!mounted.current || activeRequest.current) return;
     const request = { ctrl: new AbortController() };
     activeRequest.current = request;
+    setOpeningReader?.(true);
     setLoading(true);
     setError(null);
     try {
       const source = getSource(entry.source);
+      // Local roots can reconnect or change in another window between two
+      // attempts. Refresh once before both lookups share the chapter list.
+      source.scan?.();
       const [manga, chapters] = await Promise.all([
         source
           .getManga(entry.mangaId, { signal: request.ctrl.signal })
@@ -94,6 +100,7 @@ export function ContinueScreen() {
     } finally {
       if (activeRequest.current === request) {
         activeRequest.current = null;
+        setOpeningReader?.(false);
         setLoading(false);
       }
     }
@@ -116,7 +123,7 @@ export function ContinueScreen() {
       <Box flexDirection="column" width={cols}>
         {showHeader ? <Header title="Continue reading" compact={compact} /> : null}
         <Spinner label="Opening" />
-        <KeyHints compact={compact} hints={[['esc', 'back']]} />
+        <KeyHints compact={compact} hints={[['@back', 'back']]} />
       </Box>
     );
   }
@@ -137,7 +144,7 @@ export function ContinueScreen() {
           </Text>
         )}
       />
-      <KeyHints compact={compact} hints={[['↑↓', 'move'], ['enter', 'resume'], ['esc', 'back']]} />
+      <KeyHints compact={compact} hints={[['@move', 'move'], ['@select', 'resume'], ['@back', 'back']]} />
     </Box>
   );
 }

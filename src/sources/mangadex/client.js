@@ -1,6 +1,6 @@
-import { fetchJson, fetchWithBackoff } from '../../lib/fetchWithBackoff.js';
+import { fetchJson, fetchWithBackoff, readJsonResponse } from '../../lib/fetchWithBackoff.js';
 import { MANGADEX } from '../../config.js';
-import { AuthError, SourceError } from '../../lib/AppError.js';
+import { AuthError } from '../../lib/AppError.js';
 import { getAccessToken, isLoggedIn, getSessionGeneration } from './auth.js';
 
 const headers = {
@@ -86,9 +86,15 @@ async function retryUnauthorized(run, requestHeaders, originalError, { auth, sig
 export async function mdGet(path, params, { signal, auth = false, session = getSessionGeneration() } = {}) {
   const url = `${MANGADEX.api}${path}${params ? `?${qs(params)}` : ''}`;
   const h = { ...headers, ...(await authHeader({ auth, signal, session })) };
-  const request = (requestHeaders) => fetchJson(url, {
-    headers: sessionHeaders(requestHeaders, { auth, session }), signal,
-  });
+  const request = async (requestHeaders) => {
+    const data = await fetchJson(url, {
+      headers: sessionHeaders(requestHeaders, { auth, session }), signal,
+      beforeAttempt: auth ? () => sessionHeaders({}, { auth, session }) : undefined,
+    });
+    // The response can outlive its account even when the request was valid.
+    if (auth) sessionHeaders({}, { auth, session });
+    return data;
+  };
   try {
     return await request(h);
   } catch (err) {
@@ -96,19 +102,20 @@ export async function mdGet(path, params, { signal, auth = false, session = getS
   }
 }
 
-export async function mdSend(method, path, body, { signal, auth = true, session = getSessionGeneration() } = {}) {
+export async function mdSend(method, path, body, { signal, auth = true, session = getSessionGeneration(), beforeAttempt } = {}) {
   const url = `${MANGADEX.api}${path}`;
   const send = async (h) => {
     const res = await fetchWithBackoff(url, {
       method,
+      beforeAttempt: () => {
+        if (auth) sessionHeaders({}, { auth, session });
+        beforeAttempt?.();
+      },
       headers: sessionHeaders(h, { auth, session }),
       body: body == null ? undefined : JSON.stringify(body),
       signal,
     });
-    if (!res.ok) {
-      throw new SourceError(`HTTP ${res.status} for ${url}`, { meta: { statusCode: res.status } });
-    }
-    return res.json().catch(() => ({}));
+    return readJsonResponse(res, { signal, allowNoContent: true });
   };
   const base = { ...headers, 'Content-Type': 'application/json', ...(await authHeader({ auth, signal, session })) };
   try {

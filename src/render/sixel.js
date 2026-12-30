@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
-import { withTempImage } from './chafa.js';
+import { withTempImage, capturedChafaArgs } from './chafa.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,11 +21,12 @@ const DEFAULT_CELL_H = 20;
 // ~230KB) at constant display size, which is the difference between ~7fps and
 // ~40fps on a slow terminal pixel pipeline. Landing frames use the default
 // (full color) for a crisp image at rest.
-export async function encodePixels(buffer, { format = 'sixel', colors } = {}) {
+async function encodeChafa(buffer, { format = 'sixel', colors } = {}) {
   const { stdout } = await withTempImage(buffer, (file) =>
     execFileAsync(
       'chafa',
       [
+        ...capturedChafaArgs(),
         '--format', format, '--exact-size', 'on',
         '--font-ratio', '1/1', '--animate', 'off',
         ...(colors ? ['--colors', colors] : []),
@@ -35,6 +36,14 @@ export async function encodePixels(buffer, { format = 'sixel', colors } = {}) {
     ),
   );
   return stdout; // Buffer of sixel/kitty bytes
+}
+
+// Fit mode needs the same unpadded sixel geometry as the scrollable reader.
+// Kitty has its own framing and passes through byte-for-byte.
+export async function encodePixels(buffer, { format = 'sixel', colors } = {}) {
+  if (format !== 'sixel') return encodeChafa(buffer, { format, colors });
+  const page = await encodeSixelPage(buffer, { colors });
+  return sliceSixelPage(page, { startBand: 0, numBands: page.bands.length }).sixel;
 }
 
 // Scale a page to the full viewport width ONCE. In 'width' mode the same scaled
@@ -101,7 +110,7 @@ export async function prepareImage(buffer, { mode, cols, rows, scroll = 0, cellW
 // every band starts with a colour select, so any band range stands alone.)
 const BAND_PX = 6;
 
-export function parseSixelPage(raw) {
+export function parseSixelPage(raw, { width, height } = {}) {
   const dcsStart = raw.indexOf('\x1bP');
   if (dcsStart < 0) throw new Error('no sixel DCS found in encoder output');
   const stEnd = raw.indexOf('\x1b\\', dcsStart);
@@ -116,11 +125,17 @@ export function parseSixelPage(raw) {
     ? { pan: rasterM[1], pad: rasterM[2], ph: rasterM[3] }
     : { pan: '1', pad: '1', ph: '0' };
   if (rasterM) rest = rest.slice(rasterM[0].length);
+  if (width && width < Number(raster.ph)) raster.ph = String(width);
 
   // The palette is defined entirely up front; the bands follow, separated by '-'.
   const palette = rest.match(/^((?:#\d+;2;\d+;\d+;\d+)*)/)?.[1] ?? '';
   const rawBands = rest.slice(palette.length).split('-');
   while (rawBands.length && rawBands[rawBands.length - 1] === '') rawBands.pop();
+  // chafa 1.18 pads to cell boundaries even with --exact-size on (e.g.
+  // 444px -> 480px). Use the prepared image bounds instead of looking for
+  // blank lines, since actual page margins must stay part of the image.
+  const actualHeight = Math.min(height || Infinity, Number(rasterM?.[4]) || Infinity, rawBands.length * BAND_PX);
+  rawBands.length = Math.ceil(actualHeight / BAND_PX);
 
   // chafa omits a band's leading colour select when it equals the previous
   // band's last colour (the register carries across '-'). For a band to be the
@@ -134,15 +149,21 @@ export function parseSixelPage(raw) {
     return fixed;
   });
 
-  return { intro, raster, palette, bands, height: bands.length * BAND_PX };
+  return { intro, raster, palette, bands, height: actualHeight };
 }
 
 // Encode a full page to a parsed, sliceable sixel (one chafa call per page).
 // `colors` (optional) is forwarded to encodePixels; the motion-quality glide
 // path passes '16' for a smaller, lower-fidelity encode.
 export async function encodeSixelPage(buffer, { colors } = {}) {
-  const raw = (await encodePixels(buffer, { format: 'sixel', colors })).toString('latin1');
-  return parseSixelPage(raw);
+  const raw = (await encodeChafa(buffer, { format: 'sixel', colors })).toString('latin1');
+  // scalePage and prepareImage always produce PNGs. Read the fixed IHDR
+  // fields directly to avoid a second sharp decode or metadata operation.
+  const size = buffer.length >= 24 && buffer.readUInt32BE(0) === 0x89504e47
+    && buffer.toString('ascii', 12, 16) === 'IHDR'
+    ? { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
+    : undefined;
+  return parseSixelPage(raw, size);
 }
 
 // Compose a complete sixel image from a band window (sub-millisecond). Pv is
@@ -155,6 +176,7 @@ export function sliceSixelPage(page, { startBand, numBands }) {
   const start = Math.max(0, Math.min(startBand, total - k));
   const body = page.bands.slice(start, start + k).join('-');
   const r = page.raster;
-  const str = `${page.intro}"${r.pan};${r.pad};${r.ph};${k * BAND_PX}${page.palette}${body}\x1b\\`;
-  return { sixel: Buffer.from(str, 'latin1'), startBand: start, bands: total, numBands: k, height: k * BAND_PX };
+  const height = Math.min(k * BAND_PX, page.height - start * BAND_PX);
+  const str = `${page.intro}"${r.pan};${r.pad};${r.ph};${height}${page.palette}${body}\x1b\\`;
+  return { sixel: Buffer.from(str, 'latin1'), startBand: start, bands: total, numBands: k, height };
 }

@@ -59,3 +59,42 @@ describe('MangaDex chapter cache ratings', () => {
     expect(mocks.mdGet).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('invalid successful responses never become cached failures', () => {
+  const row = { id: 'm', attributes: { title: { en: 'Book' } } };
+  const valid = { data: [row], offset: 0, limit: 20, total: 1 };
+
+  it.each([{}, { data: {} }, { data: [null] }, { data: [{}] }, { limit: 0 },
+    { offset: 20 }, { total: '1' }, { limit: -1 }])('can retry a malformed search %#', async bad => {
+    const q = JSON.stringify(bad);
+    mocks.mdGet.mockResolvedValueOnce(Object.keys(bad).length ? { ...valid, ...bad } : bad)
+      .mockResolvedValueOnce(valid);
+    await expect(md.search(q)).rejects.toMatchObject({ name: 'SourceError' });
+    expect((await md.search(q)).data[0].title).toBe('Book');
+    expect(mocks.mdGet).toHaveBeenCalledTimes(2);
+  });
+
+  it('guards true collection pagination for chapter feeds and follows', async () => {
+    mocks.mdGet.mockResolvedValueOnce({ ...valid, offset: 0 }).mockResolvedValueOnce({ ...valid, offset: 500 })
+      .mockResolvedValueOnce({ ...valid, data: null });
+    await expect(md.listChapters('missing', { offset: 500 })).rejects.toMatchObject({ name: 'SourceError' });
+    expect((await md.listChapters('missing', { offset: 500 })).data[0].id).toBe('m');
+    await expect(md.getFollows()).rejects.toMatchObject({ name: 'SourceError' });
+  });
+
+  it('keeps valid titles selectable despite malformed optional metadata', async () => {
+    const odd = { ...row, relationships: {}, attributes: {
+      title: { en: {} }, altTitles: [null, { ja: '本' }], tags: [null, 0], description: { en: [] },
+    } };
+    mocks.mdGet.mockResolvedValueOnce({ data: odd });
+    expect(await md.getManga('m')).toMatchObject({ title: '本', description: '', authors: [], tags: [] });
+  });
+});
+
+it('rejects the wrong title identity before caching a successful response', async () => {
+  const attributes = { title: { en: 'Book' } };
+  mocks.mdGet.mockResolvedValueOnce({ data: { id: 'other', attributes } })
+    .mockResolvedValueOnce({ data: { id: 'expected', attributes } });
+  await expect(md.getManga('expected')).rejects.toMatchObject({ name: 'SourceError' });
+  expect((await md.getManga('expected')).id).toBe('expected');
+});

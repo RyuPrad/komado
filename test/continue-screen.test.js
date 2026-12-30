@@ -7,16 +7,18 @@ const mocks = vi.hoisted(() => ({
   entries: [],
   progress: null,
   chapters: [],
+  scan: vi.fn(),
   getManga: vi.fn(),
   listAllChapters: vi.fn(),
 }));
 
 vi.mock('../src/state/store.js', () => ({
   getAllProgress: () => mocks.entries,
+  getCredentials: () => null,
   getProgress: () => mocks.progress,
 }));
 vi.mock('../src/sources/index.js', () => ({
-  getSource: () => ({ getManga: (...args) => mocks.getManga(...args) }),
+  getSource: id => ({ scan: id === 'local' ? mocks.scan : undefined, getManga: (...args) => mocks.getManga(...args) }),
   listAllChapters: (...args) => mocks.listAllChapters(...args),
 }));
 
@@ -48,11 +50,38 @@ beforeEach(() => {
   mocks.entries = [{ ...entry }];
   mocks.progress = { ...entry };
   mocks.chapters = [];
+  mocks.scan.mockReset();
   mocks.getManga.mockReset().mockResolvedValue(manga);
   mocks.listAllChapters.mockReset().mockImplementation(async () => mocks.chapters);
 });
 
 describe('ContinueScreen recovery', () => {
+  it('rescans on a second attempt after reconnecting a local library', async () => {
+    mocks.entries = [{ ...entry, source: 'local' }];
+    let connected = false;
+    mocks.scan.mockImplementation(() => { mocks.chapters = connected ? [{ id: entry.chapterId }] : []; });
+    mocks.listAllChapters.mockImplementation(async () => {
+      if (!mocks.chapters.length) throw Error('Library missing');
+      return mocks.chapters;
+    });
+    const openReader = vi.fn();
+    const view = render(
+      <UIContext.Provider value={{ dimensions: { cols: 80, rows: 24 }, openReader }}>
+        <ContinueScreen />
+      </UIContext.Provider>,
+    );
+    try {
+      await sleep(20);
+      view.stdin.write('\r');
+      await waitFor(() => view.lastFrame().includes('Library missing'));
+      connected = true;
+      view.stdin.write('\r');
+      await waitFor(() => openReader.mock.calls.length > 0);
+      expect(mocks.scan).toHaveBeenCalledTimes(2);
+      expect(openReader).toHaveBeenCalledWith(expect.objectContaining({ startPage: entry.page }));
+    } finally { view.unmount(); }
+  });
+
   it('keeps long history rows selectable inside a short narrow viewport', async () => {
     mocks.entries = Array.from({ length: 16 }, (_, i) => ({
       ...entry, mangaId: `m${i}`, mangaTitle: '日本語の長いタイトル'.repeat(5),
@@ -181,6 +210,35 @@ describe('ContinueScreen recovery', () => {
       resumeUnavailableFor: 'old-id',
       notice: expect.stringMatching(/saved chapter is no longer available/i),
     }));
+  });
+
+  it('keeps the highlighted chapter selectable in a narrow split after resizing', async () => {
+    const openReader = vi.fn();
+    mocks.chapters = Array.from({ length: 20 }, (_, i) => ({
+      id: String(i), number: String(i + 1), title: '長いタイトル'.repeat(6),
+    }));
+    const screen = (cols, rows) => (
+      <UIContext.Provider value={{ dimensions: { cols, rows }, openReader }}>
+        <MangaScreen params={{ sourceId: 'test', manga }} />
+      </UIContext.Provider>
+    );
+    const app = render(screen(80, 24));
+    try {
+      await waitFor(() => app.lastFrame().includes('1/20'));
+      await sleep(25);
+      app.stdin.write('G');
+      await sleep(35);
+      app.rerender(screen(21, 7));
+      await sleep(35);
+      const lines = app.lastFrame().split('\n');
+      expect(app.lastFrame()).toContain('Chapters (20)');
+      expect(app.lastFrame()).toContain('20/20');
+      expect(lines.length).toBeLessThanOrEqual(6);
+      expect(lines.every(line => displayWidth(line) <= 19)).toBe(true);
+      app.stdin.write('\r');
+      await waitFor(() => openReader.mock.calls.length === 1);
+      expect(openReader.mock.calls[0][0].chapterIndex).toBe(19);
+    } finally { app.unmount(); }
   });
 
   it('shows the recovery notice and suppresses the stale resume shortcut', async () => {

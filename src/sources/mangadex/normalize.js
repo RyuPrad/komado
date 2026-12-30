@@ -1,21 +1,33 @@
 import { makeManga, makeChapter, globalKey } from '../../domain/shape.js';
+import { SourceError } from '../../lib/AppError.js';
 import { MANGADEX } from '../../config.js';
 
 const SOURCE = 'mangadex';
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+const text = value => typeof value === 'string' ? value : '';
+const rows = value => Array.isArray(value) ? value.filter(record) : [];
+
+export function validateEntry(entry) {
+  if (!text(entry?.id).trim() || !record(entry.attributes)) {
+    throw new SourceError('Invalid MangaDex result. Please try again.');
+  }
+  return entry;
+}
+
 
 // MangaDex localizes strings as { en: "...", ja: "..." }. Prefer English, then
 // whatever's first.
 function localized(map) {
-  if (!map || typeof map !== 'object') return '';
-  return map.en || map[Object.keys(map)[0]] || '';
+  if (!record(map)) return '';
+  return text(map.en) || Object.values(map).find(value => text(value)) || '';
 }
 
 export function normalizeManga(entry) {
-  const attr = entry.attributes || {};
-  const rels = entry.relationships || [];
+  const attr = validateEntry(entry).attributes;
+  const rels = rows(entry.relationships);
 
   const cover = rels.find((r) => r.type === 'cover_art');
-  const coverFile = cover?.attributes?.fileName;
+  const coverFile = text(cover?.attributes?.fileName);
   const coverUrl = coverFile
     ? `${MANGADEX.uploads}/covers/${entry.id}/${coverFile}.512.jpg`
     : null;
@@ -24,17 +36,17 @@ export function normalizeManga(entry) {
     ...new Set(
       rels
         .filter((r) => r.type === 'author' || r.type === 'artist')
-        .map((r) => r.attributes?.name)
+        .map((r) => text(r.attributes?.name))
         .filter(Boolean),
     ),
   ];
 
-  const altTitles = (attr.altTitles || [])
-    .map((o) => Object.values(o)[0])
+  const altTitles = rows(attr.altTitles)
+    .map(localized)
     .filter(Boolean);
 
-  const tags = (attr.tags || [])
-    .map((t) => t.attributes?.name?.en)
+  const tags = rows(attr.tags)
+    .map((t) => localized(t.attributes?.name))
     .filter(Boolean);
 
   return makeManga({
@@ -44,27 +56,27 @@ export function normalizeManga(entry) {
     altTitles,
     description: localized(attr.description),
     authors,
-    status: attr.status || 'unknown',
+    status: text(attr.status) || 'unknown',
     tags,
     coverUrl,
-    language: attr.originalLanguage || 'en',
+    language: text(attr.originalLanguage) || 'en',
     raw: entry,
   });
 }
 
 export function normalizeChapter(entry, mangaKey) {
-  const attr = entry.attributes || {};
-  const mangaRel = (entry.relationships || []).find((r) => r.type === 'manga');
+  const attr = validateEntry(entry).attributes;
+  const mangaRel = rows(entry.relationships).find((r) => r.type === 'manga');
   return makeChapter({
     source: SOURCE,
     id: entry.id,
-    mangaKey: mangaKey || (mangaRel ? globalKey(SOURCE, mangaRel.id) : null),
-    number: attr.chapter ?? null,
-    volume: attr.volume ?? null,
-    title: attr.title || '',
-    language: attr.translatedLanguage || 'en',
+    mangaKey: mangaKey || (text(mangaRel?.id) ? globalKey(SOURCE, mangaRel.id) : null),
+    number: text(attr.chapter) || (Number.isFinite(attr.chapter) ? String(attr.chapter) : null),
+    volume: text(attr.volume) || (Number.isFinite(attr.volume) ? String(attr.volume) : null),
+    title: text(attr.title),
+    language: text(attr.translatedLanguage) || 'en',
     pages: attr.pages ?? null,
-    publishedAt: attr.publishAt ? new Date(attr.publishAt) : null,
+    publishedAt: text(attr.publishAt) ? new Date(attr.publishAt) : null,
     raw: entry,
   });
 }

@@ -1,5 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useContext } from 'react';
 import { Box, Text } from 'ink';
+import { keyLabel } from '../lib/shortcuts.js';
+import { UIContext } from '../ui-context.js';
 import { sanitizeTerminalText } from '../lib/text.js';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -35,13 +37,20 @@ export function ErrorView({ error }) {
 
 // Footer key legend. `hints` is an array of [key, label] pairs.
 export function KeyHints({ hints = [], compact = false }) {
+  const ui = useContext(UIContext);
+  const label = key => {
+    if (key === '@move') return ['up', 'down'].map(id => keyLabel(id, ui?.config, ui?.scope, true)).join('/');
+    if (key.startsWith('@')) return keyLabel(key.slice(1), ui?.config, ui?.scope, true) || key;
+    return key;
+  };
   return (
     <Box marginTop={compact ? 0 : 1}>
-      <Text dimColor wrap="truncate-end">{hints.map(([k, l]) => `${sanitizeTerminalText(k)} ${sanitizeTerminalText(l)}`).join('   ')}</Text>
+      <Text dimColor wrap="truncate-end">{hints.map(([k, l]) => `${sanitizeTerminalText(label(k))} ${sanitizeTerminalText(l)}`).join('   ')}</Text>
     </Box>
   );
 }
 
 export function ResizeHint() {
-  return <Text dimColor wrap="truncate-end">Resize terminal to continue. Esc goes back.</Text>;
+  const ui = useContext(UIContext);
+  return <Text dimColor wrap="truncate-end">Resize terminal to continue. {keyLabel('back', ui?.config)} goes back.</Text>;
 }

@@ -1,12 +1,12 @@
-import { Box, Text } from 'ink';
-import { useUI } from '../../ui-context.js';
-import { List } from '../List.js';
-import { Header, KeyHints } from '../ui.js';
-import { getAllProgress } from '../../state/store.js';
+import { useUI, useCompanionStatus } from '../../ui-context.js';
+import { Options } from '../Options.js';
+import { keyLabel } from '../../lib/shortcuts.js';
+import { getAllProgress, getHistoryProblem } from '../../state/store.js';
 import { isLoggedIn } from '../../sources/mangadex/auth.js';
 
 export function HomeScreen() {
   const ui = useUI();
+  const { snapshot, status } = useCompanionStatus();
   const hasProgress = getAllProgress().length > 0;
 
   const items = [
@@ -15,7 +15,9 @@ export function HomeScreen() {
     ...(isLoggedIn() ? [{ id: 'library', label: 'My Library (MangaDex)', hint: 'your follows' }] : []),
     { id: 'local', label: 'Local library', hint: 'your CBZ / folders' },
     ...(hasProgress ? [{ id: 'continue', label: 'Continue reading', hint: 'resume' }] : []),
-    { id: 'settings', label: 'Settings', hint: 'config & library paths' },
+    { id: 'settings', label: 'Settings', hint: ui.monitor ? 'reading & alerts' : 'reading & library' },
+    { id: 'guide', label: 'How to use Komado', hint: keyLabel('help', ui.config) + ' for help' },
+    ...(ui.monitor ? [{ id: 'alerts', label: 'Agent alerts', hint: snapshot?.badge || status }] : []),
     { id: 'quit', label: 'Quit', hint: '' },
   ];
 
@@ -27,28 +29,17 @@ export function HomeScreen() {
       case 'local': return ui.navigate('search', { sourceId: 'local', mode: 'browse' });
       case 'continue': return ui.navigate('continue');
       case 'settings': return ui.navigate('settings');
+      case 'guide': return ui.openPanel('guide');
+      case 'alerts': return ui.openPanel('alerts');
       case 'quit': return ui.exit();
       default: return undefined;
     }
   };
 
   return (
-    <Box flexDirection="column">
-      <Header title="komado" subtitle="a terminal manga reader · MangaDex + local files" />
-      <List
-        items={items}
-        height={items.length}
-        onSelect={onSelect}
-        renderItem={(item, active) => (
-          <Box key={item.id}>
-            <Text inverse={active} color={active ? 'cyanBright' : undefined}>
-              {` ${active ? '›' : ' '} ${item.label} `}
-            </Text>
-            {item.hint ? <Text dimColor>{`  ${item.hint}`}</Text> : null}
-          </Box>
-        )}
-      />
-      <KeyHints hints={[['↑↓', 'move'], ['enter', 'select'], ['q', 'quit']]} />
-    </Box>
+    <Options title={ui.monitor ? 'komado   /   Companion' : 'komado'}
+      subtitle="Read online with MangaDex or open your own files."
+      note={getHistoryProblem()} items={items} select={onSelect}
+      hints={[['@move', 'move'], ['@select', 'select'], ['@help', 'help'], ['@quit', 'quit']]} />
   );
 }

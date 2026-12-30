@@ -39,3 +39,5 @@ jobs:
         run: npm test -- test/sixel-page.test.js test/sixel-prepare.test.js
       - name: Smoke-test the pixel viewer in a PTY
         run: python3 test/integration/pty-viewer.py
+      - name: Smoke-test Companion hooks and alerts in a PTY
+        run: python3 -I test/integration/pty-companion.py

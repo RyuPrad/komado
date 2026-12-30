@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useContext } from 'react';
+import { actionFor, inkKey } from '../lib/shortcuts.js';
+import { UIContext } from '../ui-context.js';
 import { Box, Text, useInput } from 'ink';
 
 // Reusable windowed, keyboard-driven list. The parent supplies `renderItem`
@@ -10,11 +12,13 @@ export function List({
   onHighlight,
   renderItem,
   height = 12,
+  initialIndex = 0,
   showPosition = true,
   isActive = true,
   emptyText = 'Nothing here yet.',
 }) {
-  const [index, setIndex] = useState(0);
+  const ui = useContext(UIContext);
+  const [index, setIndex] = useState(Math.max(0, initialIndex));
   const count = items.length;
   const windowHeight = Math.max(1, Math.floor(Number.isFinite(height) ? height : 12));
   // Clamp on read instead of in an effect, so a shrinking list can't leave the
@@ -33,14 +37,15 @@ export function List({
   }, [selected, count]);
 
   useInput((input, key) => {
-    if (!count) return;
-    if (key.downArrow || input === 'j') setIndex(Math.min(count - 1, selected + 1));
-    else if (key.upArrow || input === 'k') setIndex(Math.max(0, selected - 1));
-    else if (key.pageDown) setIndex(Math.min(count - 1, selected + windowHeight));
-    else if (key.pageUp) setIndex(Math.max(0, selected - windowHeight));
-    else if (input === 'g') setIndex(0);
-    else if (input === 'G') setIndex(count - 1);
-    else if (key.return) onSelect?.(items[selected], selected);
+    if (!count || ui?.blocked) return;
+    const action = actionFor(ui?.scope || 'home', inkKey(input, key), ui?.config);
+    if (action === 'down') setIndex(Math.min(count - 1, selected + 1));
+    else if (action === 'up') setIndex(Math.max(0, selected - 1));
+    else if (action === 'nextList') setIndex(Math.min(count - 1, selected + windowHeight));
+    else if (action === 'prevList') setIndex(Math.max(0, selected - windowHeight));
+    else if (action === 'first') setIndex(0);
+    else if (action === 'last') setIndex(count - 1);
+    else if (action === 'select') onSelect?.(items[selected], selected);
   }, { isActive });
 
   if (!count) {

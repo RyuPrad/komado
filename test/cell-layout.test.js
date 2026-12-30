@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Box, render } from 'ink';
+import { Box, Text, render } from 'ink';
 import { UIContext } from '../src/ui-context.js';
 import { ReaderScreen } from '../src/components/screens/ReaderScreen.js';
+import { useStdoutDimensions } from '../src/hooks/useStdoutDimensions.js';
 import { getInkViewport } from '../src/lib/layout.js';
 import { displayWidth } from '../src/lib/text.js';
 
@@ -66,7 +67,7 @@ async function waitFor(check) {
   throw new Error('timed out waiting for terminal output');
 }
 
-function reader(dimensions) {
+function terminalFor(dimensions, tree) {
   const stdout = new EventEmitter();
   Object.assign(stdout, { columns: dimensions.cols, rows: dimensions.rows, isTTY: true });
   const frames = [];
@@ -74,20 +75,63 @@ function reader(dimensions) {
   const stdin = new Input();
   const stderr = new EventEmitter();
   stderr.write = () => true;
+  const instance = render(tree,
+    { stdout, stdin, stderr, debug: false, exitOnCtrlC: false, patchConsole: false });
+  return { ...instance, stdin, stdout, frames };
+}
+
+function reader(dimensions) {
   const params = {
     sourceId: 'test', manga: { id: 'm', key: 'm', title: '日本語'.repeat(30) },
     chapters: [{ id: 'c', number: '1', title: '長いタイトル'.repeat(10) }], chapterIndex: 0,
   };
-  const instance = render(
+  return terminalFor(dimensions,
     <UIContext.Provider value={{ dimensions }}>
       <Box flexDirection="column" paddingX={getInkViewport(dimensions).paddingX}>
         <ReaderScreen params={params} />
       </Box>
     </UIContext.Provider>,
-    { stdout, stdin, stderr, debug: false, exitOnCtrlC: false, patchConsole: false },
   );
-  return { ...instance, stdin, stdout, frames };
 }
+
+function Menu({ title }) {
+  const { cols } = useStdoutDimensions();
+  return <Text>{title} {cols}{'\n'}{' '.repeat(cols - 5)}60%</Text>;
+}
+
+describe('Ink pane resize', () => {
+  it('re-anchors and replays even an identical menu once per burst, with no clear on a normal update', async () => {
+    const terminal = terminalFor({ cols: 90, rows: 44 }, <Menu title="Companion" />);
+    const { stdout, frames } = terminal;
+    const clear = '\x1b[2J\x1b[H';
+    try {
+      await waitFor(() => frames.some(chunk => chunk.includes('Companion 90')));
+      for (const cols of [87, 84, 81, 78, 75, 78, 81, 84, 87, 90]) {
+        stdout.columns = cols;
+        stdout.emit('resize');
+      }
+      await waitFor(() => frames.includes(clear));
+      const replay = frames.slice(frames.indexOf(clear) + 1).join('');
+      expect(replay).toContain('Companion 90');
+      expect(replay).toContain('60%');
+      terminal.rerender(<Menu title="Advanced" />);
+      await waitFor(() => frames.some(chunk => chunk.includes('Advanced 90')));
+      expect(frames.filter(chunk => chunk.includes('\x1b[2J'))).toHaveLength(1);
+    } finally { terminal.unmount(); terminal.cleanup(); }
+  });
+
+  it('cancels the pending screen reset when Ink hands off the terminal', async () => {
+    const terminal = terminalFor({ cols: 90, rows: 44 }, <Menu title="Settings" />);
+    terminal.stdout.columns = 80;
+    terminal.stdout.emit('resize');
+    terminal.unmount();
+    terminal.cleanup();
+    const mark = terminal.frames.length;
+    await new Promise(resolve => setTimeout(resolve, 110));
+    expect(terminal.frames.slice(mark).join('')).not.toContain('\x1b[?2026h');
+    expect(terminal.stdout.listenerCount('resize')).toBe(0);
+  });
+});
 
 beforeEach(() => {
   mocks.setProgress.mockReset();

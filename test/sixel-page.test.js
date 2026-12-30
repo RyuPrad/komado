@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { execSync } from 'node:child_process';
 import sharp from 'sharp';
-import { parseSixelPage, sliceSixelPage, encodeSixelPage } from '../src/render/sixel.js';
+import { parseSixelPage, sliceSixelPage, encodeSixelPage, encodePixels } from '../src/render/sixel.js';
 
 // A hand-built two-band sixel: DCS intro, raster "Pan;Pad;Ph;Pv, two palette
 // defs, then band0 `-` band1 (each band re-selects its colour), then ST.
@@ -22,6 +22,17 @@ describe('parseSixelPage', () => {
 });
 
 describe('sliceSixelPage', () => {
+  it('excludes encoder padding while preserving real blank rows and a partial last band', () => {
+    const padded = '\x1bPq"1;1;10;24#0;2;100;0;0#0~~~~--@@---#0!10?\x1b\\';
+    const page = parseSixelPage(padded, { width: 4, height: 13 });
+    expect(page.bands).toEqual(['#0~~~~', '#0', '#0@@']);
+    expect(page.height).toBe(13);
+    const window = sliceSixelPage(page, { startBand: 1, numBands: 2 });
+    expect(window.height).toBe(7);
+    expect(window.sixel.toString('latin1')).toContain('"1;1;4;7');
+    expect(sliceSixelPage(page, { startBand: 0, numBands: 2 }).height).toBe(12);
+  });
+
   it('windows a band range and rewrites Pv to the window height', () => {
     const p = parseSixelPage(CRAFTED);
     const { sixel, startBand } = sliceSixelPage(p, { startBand: 1, numBands: 1 });
@@ -52,6 +63,18 @@ const hasChafa = (() => {
 })();
 
 describe.skipIf(!hasChafa)('encodeSixelPage (chafa)', () => {
+  it('keeps the prepared PNG dimensions through width, glide and fit encoding', async () => {
+    const png = await sharp({ create: { width: 800, height: 444, channels: 3, background: 'navy' } })
+      .png().toBuffer();
+    for (const colors of [undefined, '16']) {
+      const page = await encodeSixelPage(png, { colors });
+      expect(page.bands).toHaveLength(74);
+      expect(page.height).toBe(444);
+    }
+    const fit = await encodePixels(png, { format: 'sixel' });
+    expect(fit.toString('latin1')).toContain('"1;1;800;444');
+  });
+
   it('encodes a real page into independent, sliceable bands', async () => {
     const w = 120, h = 180, c = 3;
     const data = Buffer.alloc(w * h * c);

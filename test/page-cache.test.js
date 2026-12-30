@@ -95,8 +95,8 @@ describe('page cache', () => {
     await cache.readCachedPage('a');
     await vi.waitFor(() => expect(fs.statSync(fileOf('a')).mtimeMs).toBeGreaterThan(Date.now() - 60_000));
 
-    const oldTmp = path.join(cacheDir, 'x.img.1.tmp');
-    const newTmp = path.join(cacheDir, 'y.img.2.tmp');
+    const oldTmp = fileOf('x') + '.1.tmp';
+    const newTmp = fileOf('y') + '.2.tmp';
     fs.writeFileSync(oldTmp, 'partial');
     fs.writeFileSync(newTmp, 'in progress');
     const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
@@ -152,6 +152,20 @@ describe('MangaDex pages on disk', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('requires reopening when a handout changes the chapter revision', async () => {
+    const png = await image(85);
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 403 })).mockResolvedValueOnce(new Response(png));
+    const next = handout('https://node-b');
+    next.chapter.hash = 'other';
+    const md = await loadSource({ handouts: [handout('https://node-a'), next], fetch });
+    const [page] = await md.getPages('changed');
+    await expect(md.loadPageBuffer(page)).rejects.toThrow(/chapter changed/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await writesSettle();
+    expect(await cache.readCachedPage(page.cacheKey)).toBeNull();
+    expect(await cache.readCachedPage('mangadex/data-saver/other/s0.png')).toBeNull();
+  });
+
   it('never caches a failed download', async () => {
     const fetch = vi.fn(async () => ({ ok: false, status: 404, body: { cancel: async () => {} } }));
     const md = await loadSource({ handouts: [handout('https://node-a'), handout('https://node-b')], fetch });
@@ -160,4 +174,99 @@ describe('MangaDex pages on disk', () => {
     await writesSettle();
     expect(cachedFiles()).toEqual([]);
   });
+});
+
+describe('cache faults', () => {
+  const fileOf = key => path.join(cacheDir, createHash('sha256').update(key).digest('hex') + '.img');
+
+  it('rejects truncated images with valid magic bytes both on read and write', async () => {
+    const full = await image(40);
+    const short = full.subarray(0, Math.floor(full.length / 2));
+    cache.writeCachedPage('short', short);
+    await writesSettle();
+    expect(cachedFiles()).toEqual([]);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(fileOf('damaged'), short);
+    expect(await cache.readCachedPage('damaged')).toBeNull();
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('does not refill after Clear and leaves foreign files alone', async () => {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const note = path.join(cacheDir, 'note.txt');
+    fs.writeFileSync(note, 'not a page');
+    await cache.sweepPageCache({ cap: 1 });
+    cache.writeCachedPage('pending', await image(50));
+    cache.clearPageCache();
+    await writesSettle();
+    expect(fs.readFileSync(note, 'utf8')).toBe('not a page');
+    expect(cachedFiles()).toEqual(['note.txt']);
+    expect(await cache.pageCacheStats()).toEqual({ files: 0, bytes: 0 });
+  });
+
+  it('cannot clear a regular file in place of a cache directory', async () => {
+    fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
+    fs.writeFileSync(cacheDir, 'leave this untouched');
+    expect(() => cache.clearPageCache()).toThrow(/Could not clear/);
+    expect(await cache.readCachedPage('k1')).toBeNull();
+    cache.writeCachedPage('k1', await image(30));
+    await writesSettle();
+    expect(fs.readFileSync(cacheDir, 'utf8')).toBe('leave this untouched');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not follow redirected page cache storage', async () => {
+    fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
+    const target = path.join(root, 'outside');
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, cacheDir, 'dir');
+    const png = await image(30);
+    const foreign = fileOf('k2') + '.' + process.pid + '.tmp';
+    fs.writeFileSync(foreign, 'keep');
+    fs.writeFileSync(fileOf('k1'), png);
+    expect(await cache.readCachedPage('k1')).toBeNull();
+    cache.writeCachedPage('k2', png);
+    await writesSettle();
+    await expect(cache.sweepPageCache({ cap: 1 })).rejects.toThrow(/ordinary/);
+    expect(() => cache.clearPageCache()).toThrow(/Could not clear/);
+    expect(fs.readFileSync(foreign, 'utf8')).toBe('keep');
+    expect(fs.readdirSync(target).sort()).toEqual([path.basename(fileOf('k1')), path.basename(foreign)].sort());
+  });
+
+  it('survives a failed cache rename without invalidating a previous download', async () => {
+    const first = await image(10);
+    const second = await image(20);
+    cache.writeCachedPage('k1', first);
+    await writesSettle();
+    const original = fs.renameSync;
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((src, dst) => {
+      if (dst === fileOf('k1')) throw Object.assign(Error('full'), { code: 'ENOSPC' });
+      return original(src, dst);
+    });
+    try {
+      cache.writeCachedPage('k1', second);
+      await writesSettle();
+      expect(cachedFiles()).toHaveLength(1);
+      expect(await cache.readCachedPage('k1')).toEqual(first);
+    } finally { rename.mockRestore(); }
+    cache.writeCachedPage('k1', second);
+    await writesSettle();
+    expect(await cache.readCachedPage('k1')).toEqual(second);
+  });
+});
+
+it('keeps progress and settings writable when the cache parent is an ordinary file', async () => {
+  const parent = path.dirname(cacheDir);
+  fs.writeFileSync(parent, 'unrelated file');
+  const { ensureDirs } = await import('../src/config.js');
+  expect(ensureDirs()).toBe(false);
+  await expect(cache.pageCacheStats()).rejects.toThrow();
+  expect(() => cache.clearPageCache()).toThrow(/Could not clear/);
+  expect(store.setConfig({ language: 'fr' }).language).toBe('fr');
+  store.setProgress('local:m', { source: 'local', mangaId: 'm', chapterId: 'ch', page: 4 });
+  expect(store.flushProgress()).toBe(true);
+  expect(JSON.parse(fs.readFileSync(path.join(root, 'progress.json')))['local:m'].page).toBe(4);
+  expect(fs.readFileSync(parent, 'utf8')).toBe('unrelated file');
+  fs.renameSync(parent, parent + '.old');
+  expect(ensureDirs()).toBe(true);
+  expect(await cache.pageCacheStats()).toEqual({ files: 0, bytes: 0 });
 });
