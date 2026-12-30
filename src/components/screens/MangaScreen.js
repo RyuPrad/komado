@@ -1,3 +1,4 @@
+import { actionFor, inkKey, keyLabel } from '../../lib/shortcuts.js';
 import { useState, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useUI } from '../../ui-context.js';
@@ -6,8 +7,9 @@ import { getProgress } from '../../state/store.js';
 import { isLoggedIn } from '../../sources/mangadex/auth.js';
 import { chapterLabel } from '../../domain/shape.js';
 import { List } from '../List.js';
-import { Header, Spinner, ErrorView, KeyHints } from '../ui.js';
-import { truncate } from '../../lib/text.js';
+import { Header, Spinner, ErrorView, KeyHints, ResizeHint } from '../ui.js';
+import { truncateWidth, sanitizeTerminalText } from '../../lib/text.js';
+import { getInkViewport, isInkViewportUsable } from '../../lib/layout.js';
 
 export function MangaScreen({ params }) {
   const { sourceId, manga: initial, notice, resumeUnavailableFor = null } = params;
@@ -71,46 +73,52 @@ export function MangaScreen({ params }) {
     if (idx >= 0) openAt(idx, resumableProgress.page || 0);
   };
 
-  useInput((input) => {
-    if (input === 'r' && resumableProgress && chapters.length) resume();
+  useInput((input, key) => {
+    if (ui.blocked) return;
+    const action = actionFor('manga', inkKey(input, key), ui.config);
+    if (action === 'resume' && resumableProgress && chapters.length) resume();
   });
 
-  const cols = ui.dimensions.cols || 80;
+  const viewport = getInkViewport(ui.dimensions);
+  if (!isInkViewportUsable(viewport)) return <ResizeHint />;
+  const { cols, rows } = viewport;
+  const compact = rows < 15;
+  const clip = (value, size = cols) => truncateWidth(sanitizeTerminalText(value), size);
+  // Leave at least one selectable chapter when a split gets very short.
+  const showHeader = rows >= 5;
+  const showNotice = notice && (resumeUnavailableFor == null || recoveryPending);
+  const showResume = resumableProgress && rows >= 6;
+  const showTags = !compact && manga.tags?.length > 0;
+  const showDescription = !compact && manga.description;
+  const overhead = (showHeader ? compact ? 1 : 3 : 0) + (compact ? 1 : 2)
+    + (showNotice ? 1 : 0) + (showResume ? 1 : 0) + (showTags ? 1 : 0)
+    + (showDescription ? 1 : 0) + (rows >= 6 ? 1 : 0);
+  const showPosition = rows - overhead > 1 && chapters.length > rows - overhead;
+  const listHeight = rows - overhead - Number(showPosition);
   const resumeChapterId = resumableProgress?.chapterId;
 
   return (
-    <Box flexDirection="column">
-      <Header
-        title={truncate(manga.title, cols - 4)}
-        subtitle={[manga.authors?.join(', '), manga.status].filter(Boolean).join(' · ')}
-      />
-      {notice && (resumeUnavailableFor == null || recoveryPending)
-        ? <Text color="yellow">{notice}</Text>
-        : null}
-      {manga.tags?.length ? (
-        <Text color="blue">{truncate(manga.tags.join(' · '), cols - 4)}</Text>
-      ) : null}
-      {manga.description ? (
-        <Box marginTop={1} width={cols - 4}>
-          <Text dimColor wrap="truncate-end">
-            {truncate(manga.description.replace(/\s+/g, ' '), (cols - 4) * 3)}
-          </Text>
-        </Box>
-      ) : null}
-      {resumableProgress ? (
-        <Box marginTop={1}>
-          <Text color="green">{`▶ Resume Ch.${resumableProgress.chapterNumber ?? '?'} p.${(resumableProgress.page || 0) + 1}  (press r)`}</Text>
-        </Box>
-      ) : null}
-
-      <Box marginTop={1} flexDirection="column">
-        <Text bold>{`Chapters ${chapters.length ? `(${chapters.length})` : ''}`}</Text>
+    <Box width={cols} flexDirection="column">
+      {showHeader && <Header
+        compact={compact}
+        title={clip(manga.title)}
+        subtitle={clip([manga.authors?.join(', '), manga.status].filter(Boolean).join(' · ')) || ' '}
+      />}
+      {showNotice && <Text color="yellow" wrap="truncate-end">{clip(notice)}</Text>}
+      {showTags && <Text color="blue" wrap="truncate-end">{clip(manga.tags.join(' · '))}</Text>}
+      {showDescription && <Text dimColor wrap="truncate-end">{clip(manga.description.replace(/\s+/g, ' '))}</Text>}
+      {showResume && <Text color="green" wrap="truncate-end">
+        {clip(`▶ Resume Ch.${resumableProgress.chapterNumber ?? '?'} p.${(resumableProgress.page || 0) + 1}  (press ${keyLabel('resume', ui.config, 'manga', true)})`)}
+      </Text>}
+      <Box flexDirection="column">
+        {rows >= 6 && <Text bold wrap="truncate-end">{`Chapters ${chapters.length ? `(${chapters.length})` : ''}`}</Text>}
         {loading ? <Spinner label="Loading chapters" /> : null}
         {error ? <ErrorView error={error} /> : null}
         {!loading && !error ? (
           <List
             items={chapters}
-            height={Math.max(4, (ui.dimensions.rows || 24) - 12)}
+            initialIndex={ui.view?.chapterId ? chapters.findIndex(c => c.id === ui.view.chapterId) : 0}
+            height={listHeight} showPosition={showPosition}
             onSelect={(_c, index) => openAt(index)}
             emptyText="No chapters available in this language (try changing language in Settings)."
             renderItem={(ch, active) => {
@@ -119,11 +127,11 @@ export function MangaScreen({ params }) {
               return (
                 <Box key={ch.id}>
                   <Text
-                    inverse={active}
+                    wrap="truncate-end" inverse={active}
                     color={active ? 'cyanBright' : isResume ? 'green' : undefined}
                     dimColor={!active && read && !isResume}
                   >
-                    {` ${isResume ? '▶ ' : read ? '✓ ' : '  '}${truncate(chapterLabel(ch), cols - 8)} `}
+                    {` ${isResume ? '▶ ' : read ? '✓ ' : '  '}${clip(chapterLabel(ch), cols - 4)} `}
                   </Text>
                 </Box>
               );
@@ -131,7 +139,7 @@ export function MangaScreen({ params }) {
           />
         ) : null}
       </Box>
-      <KeyHints hints={[['↑↓', 'move'], ['enter', 'read'], ...(resumableProgress ? [['r', 'resume']] : []), ['esc', 'back']]} />
+      <KeyHints compact={compact} hints={[['@move', 'move'], ['@select', 'read'], ...(resumableProgress ? [['@resume', 'resume']] : []), ['@back', 'back']]} />
     </Box>
   );
 }

@@ -8,7 +8,8 @@ const mocks = vi.hoisted(() => ({
   generation: 0,
 }));
 
-vi.mock('../src/lib/fetchWithBackoff.js', () => ({
+vi.mock('../src/lib/fetchWithBackoff.js', async importOriginal => ({
+  ...await importOriginal(),
   fetchJson: (...args) => mocks.fetchJson(...args),
   fetchWithBackoff: (...args) => mocks.fetchWithBackoff(...args),
 }));
@@ -31,6 +32,25 @@ beforeEach(() => {
 });
 
 describe('MangaDex 401 recovery', () => {
+  it.each([204, 205])('accepts an intentional HTTP %i with no JSON on a write', async status => {
+    mocks.getAccessToken.mockResolvedValue('token');
+    mocks.fetchWithBackoff.mockResolvedValue(new Response(null, { status }));
+    await expect(mdSend('POST', '/manga/m1/read', {})).resolves.toEqual({});
+  });
+
+  it('does not treat malformed JSON or an interrupted read-marker acknowledgement as success', async () => {
+    mocks.getAccessToken.mockResolvedValue('token');
+    const body = new ReadableStream({ start(c) { c.error(new TypeError('terminated')); } });
+    mocks.fetchWithBackoff.mockResolvedValueOnce(new Response('{"partial":'))
+      .mockResolvedValueOnce(new Response(body));
+    for (const message of ['Invalid JSON response.', 'Could not read the response body.']) {
+      const error = await mdSend('POST', '/manga/m1/read', {}).catch(err => err);
+      expect(error).toMatchObject({ name: 'SourceError', message });
+      expect(error.cause).toBeUndefined();
+    }
+    expect(mocks.fetchWithBackoff).toHaveBeenCalledTimes(2);
+  });
+
   it('retries a public request with the forced-refresh token', async () => {
     const firstError = unauthorized();
     mocks.getAccessToken

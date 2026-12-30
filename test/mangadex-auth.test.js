@@ -7,6 +7,7 @@ vi.mock('../src/state/store.js', () => ({
   getCredentials: () => (store.creds?.refreshToken ? store.creds : null),
   setCredentials: (next) => { store.creds = { ...next }; return store.creds; },
   clearCredentials: () => { store.creds = {}; },
+  beginCredentialRefresh: () => () => {},
 }));
 
 const { login, logout, getAccessToken, isLoggedIn } = await import('../src/sources/mangadex/auth.js');
@@ -211,4 +212,28 @@ describe('mangadex auth', () => {
     await expect(oldLogin).rejects.toMatchObject({ name: 'AbortError' });
     expect(store.creds).toMatchObject({ clientId: 'B-client', refreshToken: 'B-RT' });
   });
+});
+
+it.each([null, {}, { access_token: '\0', refresh_token: 'bad' },
+  { access_token: '鋼', refresh_token: 'bad' }, { access_token: 'only' }, { access_token: {}, refresh_token: 'bad' }])(
+  'rejects malformed successful login %j without replacing the previous session', async bad => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(Response.json(bad)));
+    await login(creds);
+    const saved = { ...store.creds };
+    await expect(login({ ...creds, clientId: 'other' })).rejects.toMatchObject({ name: 'AuthError' });
+    expect(store.creds).toEqual(saved);
+    expect(await getAccessToken()).toBe('AT');
+  },
+);
+
+it('never echoes an OAuth body into a login error or its nested causes', async () => {
+  const marker = 'PRIVATE_FIXTURE';
+  const { inspect } = await import('node:util');
+  for (const response of [Response.json({ error: marker, error_description: marker }, { status: 400 }), new Response(marker)]) {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+    const err = await login(creds).catch(e => e);
+    expect(err.name).toBe('AuthError');
+    expect(inspect(err, { depth: null })).not.toContain(marker);
+    expect(store.creds?.refreshToken).toBeFalsy();
+  }
 });

@@ -31,6 +31,19 @@ async function localServer(handler) {
 }
 
 describe('app HTTP lifetime', () => {
+  it('limits the time to finish the body, even after successful headers', async () => {
+    const server = await localServer((_request, response) => {
+      response.writeHead(200);
+      response.write('partial');
+    });
+    try {
+      const res = await fetchWithBackoff(server.url, { timeoutMs: 300, retries: 0 });
+      await expect(res.arrayBuffer()).rejects.toMatchObject({
+        name: 'SourceError', message: 'Request timed out after 300ms',
+      });
+    } finally { await server.close(); }
+  });
+
   it('keeps shared work alive across screen cancellation and closes it on app exit', async () => {
     let networkSignal;
     vi.stubGlobal('fetch', vi.fn((_url, { signal }) => {

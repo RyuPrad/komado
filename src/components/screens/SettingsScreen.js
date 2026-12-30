@@ -1,17 +1,22 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { Box, Text, useInput } from 'ink';
-import TextInput from 'ink-text-input';
-import { useUI } from '../../ui-context.js';
-import { getConfig, setConfig } from '../../state/store.js';
-import { scan } from '../../sources/local/index.js';
+import TextInput from '../TextInput.js';
+import { useUI, useCompanionStatus } from '../../ui-context.js';
+import { getConfig, refreshConfig, setConfig } from '../../state/store.js';
+import { libraryIssue, scan } from '../../sources/local/index.js';
 import { isLoggedIn, logout } from '../../sources/mangadex/auth.js';
-import { detectCapabilities, RENDERER_CYCLE } from '../../render/detect.js';
-import { List } from '../List.js';
+import { pickInlineBackend, RENDERER_CYCLE } from '../../render/detect.js';
+import { Options } from '../Options.js';
 import { Header, KeyHints, ResizeHint } from '../ui.js';
-import { displayWidth, truncateWidth, sanitizeTerminalText } from '../../lib/text.js';
+import { sanitizeTerminalText } from '../../lib/text.js';
+import { actionFor, inkKey, keyLabel } from '../../lib/shortcuts.js';
 import { getInkViewport, isInkViewportUsable } from '../../lib/layout.js';
 import { performUninstall, uninstallTargets, displayPath, formatUninstallSummary } from '../../uninstall.js';
 import { pageCacheStats, sweepPageCache, clearPageCache } from '../../state/pageCache.js';
+import { hasIntegrations, removalPreview } from '../../companion/setup.js';
+import { terminals, savedShortcut } from '../../companion/integrations.js';
+import { testNotification } from '../../companion/monitor.js';
+import { CompanionScreen } from './CompanionScreen.js';
 
 const RATING_PRESETS = [
   ['safe'],
@@ -19,208 +24,318 @@ const RATING_PRESETS = [
   ['safe', 'suggestive', 'erotica'],
   ['safe', 'suggestive', 'erotica', 'pornographic'],
 ];
-const ratingLabel = (arr) => arr.join('+');
 const cycle = (list, current) => list[(list.indexOf(current) + 1) % list.length];
-// Page cache sizes in MB (0 = off). Cycling through "off" only stops using the
-// cache; deleting it is the explicit Clear row, so a resize never wipes it. A
-// hand-edited size moves on to the next preset above it.
 const PAGE_CACHE_SIZES = [0, 256, 512, 1024, 2048];
-const nextCacheSize = (mb) => PAGE_CACHE_SIZES.find((s) => s > mb) ?? 0;
-const formatMB = (bytes) => `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
-const measureCache = () => pageCacheStats().then(({ bytes }) => bytes);
+const formatMB = bytes => `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 
-export function SettingsScreen() {
+function savedLaunchKey(cfg) {
+  const records = Array.isArray(cfg.companionManaged) ? cfg.companionManaged : [];
+  const terminal = records.find(entry => terminals.includes(entry?.name))?.name;
+  return terminal && savedShortcut(terminal, cfg.companionShortcut, records);
+}
+
+export function SettingsScreen({ params = {} }) {
+  if (params.section === 'companion') return <CompanionScreen editLaunch={params.editLaunch} />;
+  return <SettingsMenu section={params.section || 'main'} />;
+}
+
+function SettingsMenu({ section }) {
   const ui = useUI();
-  const { cols, rows } = getInkViewport(ui.dimensions);
-  const usable = isInkViewportUsable({ cols, rows });
-  const compact = rows < 7;
-  const showPosition = rows >= 4;
-  const listHeight = Math.max(1, rows - (compact ? 2 : 5) - (showPosition ? 1 : 0));
-  const caps = detectCapabilities();
-  const [cfg, setCfg] = useState(getConfig());
-  const [editing, setEditing] = useState(null); // null | 'language' | 'addPath'
+  const { setTyping } = ui;
+  const viewport = getInkViewport(ui.dimensions);
+  const usable = isInkViewportUsable(viewport);
+  const [saved, setCfg] = useState(getConfig);
+  // App subscribes to updates from the monitor. Keep only the folder list
+  // pinned to its original snapshot so a reorder cannot change a delete target.
+  const cfg = ui.config ?? saved;
+  const companion = Boolean(ui.monitor);
+  const { status, snapshot, hint } = useCompanionStatus();
+  const [libraryIssues, setLibraryIssues] = useState([]);
+  const [editing, setEditing] = useState(null);
   const [draft, setDraft] = useState('');
-  const [highlighted, setHighlighted] = useState(null);
-  const [, setTick] = useState(0); // force a re-render after login/logout
-  const [cacheBytes, setCacheBytes] = useState(null); // null until measured
-
+  const [notice, setNotice] = useState('');
+  const [highlighted, setHighlighted] = useState('');
+  const [cacheBytes, setCacheBytes] = useState(null);
+  const usageRequest = useRef(null);
+  const [, refresh] = useState(0);
   const loggedIn = isLoggedIn();
+  const cells = pickInlineBackend(cfg, ui.caps) === 'chafa-symbols' ? 'Chafa' : 'Half-block';
+  const reader = ui.pixelFormat === 'sixel' ? 'Sixel' : ui.pixelFormat === 'kitty' ? 'Kitty' : cells;
+  const titles = {
+    main: `Settings / ${companion ? 'Companion' : 'Standalone'}${ui.version ? '  v' + ui.version : ''}`,
+    reading: 'Reading / ' + reader, notifications: companion ? 'Notifications / ' + status : 'For Companion sessions',
+    library: 'Library', storage: 'Storage / MangaDex', mangadex: 'MangaDex', advanced: 'Advanced',
+  };
+  const cacheUsage = cacheBytes === null ? 'checking…' : cacheBytes < 0 ? 'unavailable'
+    : cacheBytes > 0 && cacheBytes < 0.05 * 1024 * 1024 ? '<0.1 MB used' : formatMB(cacheBytes) + ' used';
+  const cacheSize = cfg.pageCacheMB > 0 ? cfg.pageCacheMB + ' MB' : 'off';
 
+  // A second reader can update settings while this window is browsing.
+  // Take a fresh snapshot on entry, without reordering an active menu.
+  useLayoutEffect(() => {
+    const latest = refreshConfig();
+    setCfg(latest);
+    if (section === 'library') setLibraryIssues(latest.localLibraryPaths.map(libraryIssue));
+  }, [section]);
+
+  useLayoutEffect(() => {
+    setTyping(!!editing);
+    return () => setTyping(false);
+  }, [editing, setTyping]);
+
+  const measureCache = async () => {
+    const request = pageCacheStats().catch(() => null);
+    usageRequest.current = request;
+    const stats = await request;
+    if (request !== usageRequest.current) return;
+    setCacheBytes(stats?.bytes ?? -1);
+    return stats;
+  };
   useEffect(() => {
-    ui.setTyping(!!editing);
-    return () => ui.setTyping(false);
-  }, [editing]);
+    if (section !== 'storage') return;
+    measureCache();
+    return () => { usageRequest.current = null; };
+  }, [section]);
 
-  useEffect(() => {
-    let live = true;
-    measureCache().then((bytes) => { if (live) setCacheBytes(bytes); }).catch(() => {});
-    return () => { live = false; };
-  }, []);
-
-  const save = (patch) => setCfg({ ...setConfig(patch) });
-
-  const items = [
-    { id: 'account', kind: 'account', label: loggedIn ? 'MangaDex account' : 'Log in to MangaDex…',
-      value: loggedIn ? 'logged in · enter to log out' : 'enter to log in' },
-    ...(loggedIn ? [{ id: 'syncProgress', kind: 'toggle', label: 'Sync reading progress (MangaDex)', value: cfg.syncProgress ? 'on' : 'off' }] : []),
-    { id: 'renderer', kind: 'cycle', label: 'Renderer', value: cfg.renderer + (caps.chafa ? '' : ' (chafa N/A)') },
-    { id: 'dataSaver', kind: 'toggle', label: 'Data saver (smaller images)', value: cfg.dataSaver ? 'on' : 'off' },
-    { id: 'pageCache', kind: 'cycle', label: 'Page cache (MangaDex, on disk)', value: cfg.pageCacheMB > 0 ? `${cfg.pageCacheMB} MB` : 'off' },
-    { id: 'clearPageCache', kind: 'clear', label: 'Clear page cache',
-      value: cacheBytes === null ? '' : `${formatMB(cacheBytes)} used` },
-    { id: 'rating', kind: 'cycle', label: 'Content rating', value: ratingLabel(cfg.contentRating) },
-    { id: 'language', kind: 'edit', label: 'Language (MangaDex)', value: cfg.language },
-    { id: 'addPath', kind: 'action', label: 'Add library path…', value: '' },
-    ...cfg.localLibraryPaths.map((p, i) => ({
-      id: `path:${i}`, kind: 'path', pathIndex: i, label: `Library: ${p}`, value: 'd to remove',
-    })),
-    { id: 'uninstall', kind: 'danger', label: 'Uninstall komado…', value: 'removes the app + all data' },
+  const save = patch => setCfg(setConfig(patch));
+  const recheckPath = folder => {
+    const latest = refreshConfig();
+    setCfg(latest);
+    const checks = latest.localLibraryPaths.map(libraryIssue);
+    setLibraryIssues(checks);
+    const index = latest.localLibraryPaths.indexOf(folder);
+    setNotice(index < 0 ? 'Folder already removed in another window.'
+      : checks[index]?.message || 'Folder accessible. Reopen Local library to refresh.');
+  };
+  const savePath = (folder, added = false) => {
+    let alreadyRemoved = false;
+    const latest = setConfig(({ localLibraryPaths: folders }) => {
+      if (added) return { localLibraryPaths: [...folders, folder] };
+      const index = folders.indexOf(folder);
+      if (index < 0) { alreadyRemoved = true; return null; }
+      return { localLibraryPaths: folders.filter((_, i) => i !== index) };
+    });
+    if (alreadyRemoved) return recheckPath(folder);
+    setCfg(latest);
+    // Removable drives and network shares may be offline at setup time.
+    // Probe them only after releasing the settings lock.
+    const issues = latest.localLibraryPaths.map(libraryIssue);
+    setLibraryIssues(issues);
+    setNotice(added ? issues.at(-1)?.message || 'Folder saved.' : '');
+    scan();
+  };
+  const edit = (field, initial = '') => { setDraft(initial); setEditing(field); };
+  const open = section => ui.navigate('settings', { section });
+  const toggle = (id, label, detail) => ({
+    id, label, value: cfg[id] ? 'on' : 'off', detail, run: () => save({ [id]: !cfg[id] }),
+  });
+  const page = (id, label, value, detail) => ({ id, label, value, detail, run: () => open(id) });
+  const uninstall = {
+    id: 'uninstall', label: 'Uninstall komado…', danger: true,
+    detail: 'Delete the shell install, integrations and all reading data.',
+    run: () => edit('uninstall'),
+  };
+  const clear = {
+    id: 'clearPageCache', label: 'Clear page cache', value: cacheUsage,
+    detail: 'Delete downloaded pages. Your reading progress stays saved.',
+    run: async () => {
+      // A failed clear can still have removed some pages. Never infer the
+      // remaining usage from success/failure or a stale scan on menu entry.
+      try { clearPageCache(); }
+      catch (err) { measureCache(); throw err; }
+      const stats = await measureCache();
+      if (stats === null) setNotice('Could not verify the page cache. Check folder permissions.');
+      else if (stats) setNotice(stats.files ? 'Pages remain. Retry clearing the cache.' : 'Page cache cleared.');
+    },
+  };
+  const shortcuts = {
+    id: 'shortcuts', label: 'Keyboard shortcuts', value: Object.keys(cfg.shortcuts).length ? 'custom' : 'defaults',
+    detail: 'Change reader and menu keys or restore the defaults.',
+    run: () => ui.navigate('shortcuts'),
+  };
+  const guide = { id: 'guide', label: 'How to use Komado', value: 'guide', detail: 'Learn browsing, reading and split controls.', run: () => ui.openPanel('guide') };
+  const launchKey = savedLaunchKey(cfg);
+  const setup = page('companion', 'Companion setup', launchKey || (cfg.companionTerminal === 'manual' ? 'manual' : 'configure'),
+    launchKey ? `New splits start at ${cfg.companionWidth}%. Review shortcut and hooks.` : 'Set up a separate pane with agent alerts.');
+  const channels = !cfg.notifyInput && !cfg.notifyDone ? (cfg.agentBadge ? 'working only' : 'alerts off')
+    : cfg.agentBadge ? (cfg.desktopNotifications ? 'badge+desktop' : 'badge')
+    : cfg.desktopNotifications ? 'desktop' : 'list only';
+  const alerts = page('notifications', companion ? 'Notifications' : 'Companion alerts',
+    companion && hint ? status : channels,
+    companion ? hint || 'Choose agent events, badge and desktop alerts.' : 'Preferences for Companion. This window has no listener.');
+  const mouseOff = process.env.KOMADO_NO_MOUSE === '1';
+  const mouse = [
+    toggle('clickToAdvance', 'Click to advance', mouseOff ? 'Overridden here by KOMADO_NO_MOUSE=1.' : 'Click the page to advance, even mid-scroll.'),
+    toggle('wheelScroll', 'Mouse wheel scrolling', mouseOff ? 'Overridden here by KOMADO_NO_MOUSE=1.' : 'Pan tall pages using your mouse wheel.'),
   ];
-
-  const activate = (item) => {
-    switch (item.kind) {
-      case 'account':
-        if (loggedIn) { logout(); return setTick((t) => t + 1); }
-        return ui.navigate('login');
-      case 'toggle':
-        if (item.id === 'syncProgress') return save({ syncProgress: !cfg.syncProgress });
-        return save({ dataSaver: !cfg.dataSaver });
-      case 'cycle':
-        if (item.id === 'renderer') return save({ renderer: cycle(RENDERER_CYCLE, cfg.renderer) });
-        if (item.id === 'rating') {
-          const idx = RATING_PRESETS.findIndex((p) => ratingLabel(p) === ratingLabel(cfg.contentRating));
-          return save({ contentRating: RATING_PRESETS[(idx + 1) % RATING_PRESETS.length] });
-        }
-        if (item.id === 'pageCache') {
-          const next = nextCacheSize(cfg.pageCacheMB);
-          save({ pageCacheMB: next });
-          if (next > 0) { // a smaller cap applies right away
-            sweepPageCache().then(measureCache).then(setCacheBytes).catch(() => {});
+  const smoothOff = process.env.KOMADO_NO_SMOOTH === '1';
+  const smooth = toggle('smoothScroll', 'Smooth scrolling', smoothOff
+    ? 'Overridden here by KOMADO_NO_SMOOTH=1.' : 'Smooth panning in Sixel width mode only.');
+  const canChooseRenderer = !ui.pixelFormat && ui.caps?.chafa;
+  const chafa = ui.caps?.chafa ? 'Chafa ' + (ui.caps.chafaVersion || 'available') : 'Chafa unavailable';
+  const renderer = {
+    id: 'renderer', label: 'Cell renderer', value: cfg.renderer,
+    detail: ui.pixelFormat ? `Fallback for non-pixel terminals. ${chafa}.` : `Using ${cells}. ${chafa}.`,
+    run: () => save({ renderer: cycle(RENDERER_CYCLE, cfg.renderer) }),
+  };
+  const canSmooth = ui.pixelFormat === 'sixel' && !smoothOff;
+  const preset = RATING_PRESETS.find(p => p.join() === cfg.contentRating.join());
+  const folders = cfg.localLibraryPaths.length;
+  const menus = {
+    main: [
+      page('reading', 'Reading', reader + (cfg.defaultFit ? ' · page' : ' · width'),
+        mouseOff ? 'Mouse disabled by KOMADO_NO_MOUSE=1.' : 'Page fit and controls for this terminal.'),
+      ...(companion ? [alerts, setup] : []),
+      page('library', 'Library', folders + (folders === 1 ? ' folder' : ' folders'), 'Add, recheck or remove local manga folders.'),
+      page('mangadex', 'MangaDex', cfg.language + (loggedIn ? ' · signed in' : ' · guest'), 'Account, language, content filters and data saver.'),
+      page('storage', 'Storage', cacheSize, 'MangaDex page cache limit, usage and cleanup.'),
+      shortcuts,
+      ...(!companion ? [setup] : []),
+      guide,
+      page('advanced', 'Advanced', 'other defaults', companion
+        ? 'Other reader defaults and uninstall options.' : 'Other readers, Companion alerts and uninstall.'),
+    ],
+    reading: [
+      ...(mouseOff ? [] : mouse),
+      { id: 'defaultFit', label: 'Default page fit', value: cfg.defaultFit ? 'whole page' : 'width',
+        detail: 'Starting fit when you open the reader.', run: () => save({ defaultFit: !cfg.defaultFit }) },
+      ...(canSmooth ? [smooth] : []),
+      ...(canChooseRenderer ? [renderer] : []),
+      shortcuts,
+    ],
+    notifications: [
+      ...(companion ? [{ id: 'alerts', label: 'Agent alerts', value: hint ? status : (snapshot?.alerts?.length ?? 0) + ' pending',
+        detail: hint || snapshot?.badge || 'Open the alert list. Closing it acknowledges alerts.',
+        run: () => ui.openPanel('alerts') }] : []),
+      toggle('agentBadge', 'Reader badge', 'Show the priority session on Home and in the reader.'),
+      toggle('desktopNotifications', 'Desktop notifications', 'Off keeps in-app alerts. Requires Companion.'),
+      toggle('notifyInput', 'Input and approvals', 'Show requests in the list and any enabled channels.'),
+      toggle('notifyDone', 'Turn finished', 'Show finished turns in the list and enabled channels.'),
+      { id: 'test', label: 'Send test notification', detail: 'Send one sample to this desktop, even if alerts are off.',
+        run: async () => { setNotice('Sending…'); setNotice(await testNotification()); } },
+      setup,
+    ],
+    library: [
+      { id: 'addPath', label: 'Add library path…', detail: 'Enter a folder containing manga folders or CBZ, CBR or ZIP files.', run: () => edit('addPath') },
+      ...saved.localLibraryPaths.map((folder, i) => {
+        const issue = libraryIssues[i];
+        return {
+          id: 'path:' + i, label: folder, danger: !!issue,
+          value: (issue ? issue.label + '   ' + keyLabel('select', cfg) + ' recheck   ' : '')
+            + keyLabel('removePath', cfg) + ' remove',
+          detail: 'Removing this path never deletes the files.',
+          run: () => recheckPath(folder),
+        };
+      }),
+    ],
+    mangadex: [
+      { id: 'account', label: loggedIn ? 'Log out of MangaDex' : 'Log in to MangaDex…',
+        detail: loggedIn ? 'Sign out locally. Keep your reading history.' : 'Optional. Unlock follows and chapter sync.',
+        run: () => { if (!loggedIn) return ui.navigate('login'); logout(); refresh(n => n + 1); } },
+      ...(loggedIn ? [toggle('syncProgress', 'Sync reading progress', 'Send chapter completion to MangaDex.')] : []),
+      { id: 'language', label: 'Language', value: cfg.language, detail: 'Chapter translation language.', run: () => edit('language', cfg.language) },
+      toggle('dataSaver', 'Data saver', 'Download smaller page images when available.'),
+      { id: 'rating', label: 'Content rating', value: preset ? ['safe only', '≤ suggestive', '≤ erotica', 'all ratings'][preset.length - 1] : 'custom',
+        detail: 'Includes ' + (cfg.contentRating.join(', ') || 'default ratings'),
+        run: () => save({ contentRating: cycle(RATING_PRESETS, preset) }) },
+    ],
+    storage: [
+      { id: 'pageCache', label: 'Page cache limit', value: cacheSize,
+        detail: 'Turning caching off keeps downloads until you clear them.',
+        run: async () => {
+          const limit = PAGE_CACHE_SIZES.find(s => s > cfg.pageCacheMB) ?? 0;
+          save({ pageCacheMB: limit });
+          if (limit) {
+            await sweepPageCache();
+            await measureCache();
           }
-        }
-        return undefined;
-      case 'clear':
-        clearPageCache();
-        return setCacheBytes(0);
-      case 'edit':
-        setDraft(cfg.language);
-        return setEditing('language');
-      case 'action':
-        setDraft('');
-        return setEditing('addPath');
-      case 'danger':
-        setDraft('');
-        return setEditing('uninstall');
-      default:
-        return undefined;
-    }
+        } },
+      clear,
+    ],
+    advanced: [
+      // Preserve access to saved preferences for other terminals without
+      // suggesting that they alter the active renderer or start a listener.
+      ...(!canChooseRenderer ? [renderer] : []),
+      ...(!canSmooth ? [smooth] : []),
+      ...(mouseOff ? mouse : []),
+      ...(!companion ? [alerts] : []),
+      uninstall,
+    ],
   };
 
-  const submitEdit = () => {
-    if (editing === 'uninstall') {
-      // Only the exact word commits. performUninstall() disables persistence and
-      // deletes everything; we register a goodbye to print AFTER Ink tears the
-      // alt-screen down (cli.js's restore runs first), then quit.
-      if (draft.trim().toLowerCase() === 'uninstall') {
+  const fail = err => setNotice(err.code
+    ? `Could not save settings (${err.code}). Check config.json and try again.`
+    : sanitizeTerminalText(err.message || 'Could not save settings.'));
+  const activate = async item => {
+    setNotice('');
+    try { await item.run?.(); } catch (err) { fail(err); }
+  };
+
+  const submit = () => {
+    setNotice('');
+    try {
+      if (editing === 'uninstall' && draft.trim().toLowerCase() === 'uninstall') {
+        removalPreview().apply();
         const results = performUninstall();
         process.once('exit', () => process.stdout.write(`\n${formatUninstallSummary(results)}\n`));
         ui.exit();
-        return;
-      }
-      setEditing(null);
-      setDraft('');
-      return;
-    }
-    if (editing === 'language') {
-      save({ language: draft.trim() || 'en' });
-    } else if (editing === 'addPath' && draft.trim()) {
-      save({ localLibraryPaths: [...cfg.localLibraryPaths, draft.trim()] });
-      scan();
+      } else if (editing === 'language') save({ language: draft.trim() || 'en' });
+      else if (editing === 'addPath' && draft.trim()) savePath(draft.trim(), true);
+    } catch (err) {
+      fail(err);
+      if (editing !== 'uninstall') return; // Keep the draft available for retry.
     }
     setEditing(null);
     setDraft('');
   };
 
+  const cancelEdit = () => { setEditing(null); setDraft(''); setNotice(''); };
   useInput((input, key) => {
+    if (ui.blocked) return;
     if (editing) {
-      if (key.escape) {
-        setEditing(null);
-        setDraft('');
-      }
+      if (!usable && key.escape) cancelEdit();
       return;
     }
-    if (!usable) return;
-    if (input === 'd' && highlighted?.kind === 'path') {
-      save({ localLibraryPaths: cfg.localLibraryPaths.filter((_, i) => i !== highlighted.pathIndex) });
-      scan();
+    if (!usable || !highlighted.startsWith('path:')) return;
+    if (actionFor('settings', inkKey(input, key), cfg) === 'removePath') {
+      // Another window can add, remove or reorder rows while this one is
+      // open. Remove only the folder the user actually highlighted.
+      const folder = saved.localLibraryPaths[Number(highlighted.slice(5))];
+      try { savePath(folder); } catch (err) { fail(err); }
     }
   });
 
+  const issue = highlighted.startsWith('path:')
+    ? libraryIssues[Number(highlighted.slice(5))]
+    : libraryIssues.findLast(Boolean);
+  if (!editing) return <Options title={titles[section]} items={menus[section]} select={activate}
+    note={notice || issue?.message}
+    onHighlight={item => { if (highlighted !== item.id) { setHighlighted(item.id); setNotice(''); } }} />;
   if (!usable) return <ResizeHint />;
-
+  const danger = editing === 'uninstall';
+  const confirm = viewport.cols < 44 ? 'Erase all data? Type uninstall' : 'Erase all data? Type uninstall to confirm.';
   return (
-    <Box flexDirection="column">
-      {editing && compact && rows === 3 ? null : <Header
-        compact={compact}
-        title="Settings"
-        subtitle={`chafa: ${caps.chafa ? caps.chafaVersion : 'not installed'} · backend: ${caps.chafa ? 'chafa-symbols' : 'half-block'}`}
-      />}
-
-      {editing === 'uninstall' ? (
+    <Box flexDirection="column" width={viewport.cols}>
+      {viewport.rows > 3 && <Header title={danger ? 'Uninstall komado' : titles[section]} compact />}
+      {danger && viewport.rows >= 9 && (
         <Box flexDirection="column">
-          <Text color="redBright" bold>{'⚠  Uninstall komado'}</Text>
-          <Text>This permanently deletes:</Text>
-          {uninstallTargets().map((t) => (
-            <Text key={t.path} color="red">
-              {`  • ${displayPath(t.path)}`}
-              <Text dimColor>{`  - ${t.label}`}</Text>
-            </Text>
-          ))}
-          <Box marginTop={1}>
-            <Text>{'Type '}</Text>
-            <Text color="redBright" bold>uninstall</Text>
-            <Text>{' to confirm: '}</Text>
-            <TextInput value={draft} onChange={setDraft} onSubmit={submitEdit} focus={true} />
-          </Box>
-          <KeyHints compact={compact} hints={[['enter', 'confirm'], ['esc', 'cancel']]} />
-        </Box>
-      ) : editing ? (
-        <Box flexDirection="column">
-          <Text color="cyanBright" wrap="truncate-end">
-            {editing === 'addPath' ? 'New library path (folder of manga / CBZ):' : 'Language code (e.g. en, fr, ja):'}
-          </Text>
-          <Box>
-            <Text color="cyanBright">{'› '}</Text>
-            <TextInput value={draft} onChange={setDraft} onSubmit={submitEdit} focus={true} />
-          </Box>
-          <KeyHints compact={compact} hints={[['enter', 'save'], ['esc', 'cancel']]} />
-        </Box>
-      ) : (
-        <Box flexDirection="column">
-          <List
-            items={items}
-            isActive={true}
-            height={listHeight}
-            showPosition={showPosition}
-            onSelect={activate}
-            onHighlight={(it) => setHighlighted(it)}
-            renderItem={(it, active) => {
-              const value = sanitizeTerminalText(it.value);
-              const valueWidth = Math.min(displayWidth(value), Math.floor(cols / 2));
-              const labelWidth = Math.max(1, cols - valueWidth - (value ? 1 : 0));
-              return (
-                <Box key={it.id} justifyContent="space-between">
-                  <Text wrap="truncate-end" inverse={active} color={active ? 'cyanBright' : it.kind === 'danger' ? 'red' : it.kind === 'path' ? 'blue' : undefined}>
-                    {truncateWidth(` ${sanitizeTerminalText(it.label)} `, labelWidth)}
-                  </Text>
-                  {value ? <Text dimColor wrap="truncate-end">{truncateWidth(value, valueWidth)}</Text> : null}
-                </Box>
-              );
-            }}
-          />
-          <KeyHints compact={compact} hints={[['↑↓', 'move'], ['enter', 'change'], ['d', 'remove path'], ['esc', 'back']]} />
+          <Text color="redBright" bold>This permanently deletes:</Text>
+          {uninstallTargets().map(t => <Text key={t.path} wrap="truncate-end" color="red">
+            {sanitizeTerminalText(displayPath(t.path) + '  ' + t.label)}
+          </Text>)}
+          {hasIntegrations() && <Text color="red" wrap="truncate-end">Removes managed shortcuts and hooks too.</Text>}
         </Box>
       )}
+      {danger && viewport.rows >= 5 && viewport.rows < 9 && (
+        <Text wrap="truncate-end" color="red">Deletes history and login.</Text>
+      )}
+      <Text wrap="truncate-end" color={danger ? 'redBright' : notice ? 'yellow' : 'cyanBright'}>
+        {notice || (danger ? confirm : editing === 'language' ? 'Language code (en, fr, ja…)' : 'New library path (folder of manga / CBZ)')}
+      </Text>
+      <Box height={1} width={viewport.cols} flexDirection="column">
+        <TextInput width={viewport.cols} value={draft} onChange={setDraft} onSubmit={submit} onEscape={cancelEdit} />
+      </Box>
+      <KeyHints compact hints={[['Enter', danger ? 'confirm' : 'save'], ['Esc', 'cancel']]} />
     </Box>
   );
 }

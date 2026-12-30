@@ -1,6 +1,6 @@
 {
   "name": "komado",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "A terminal manga reader (MangaDex + local files) rendered with Ink.",
   "keywords": [
     "manga",
@@ -45,10 +45,11 @@
   "dependencies": {
     "adm-zip": "^0.6.1",
     "ink": "^5.1.0",
-    "ink-text-input": "^6.0.0",
+    "jsonc-parser": "^3.3.1",
     "node-unrar-js": "^2.0.2",
     "react": "^18.3.1",
-    "sharp": "^0.35.5"
+    "sharp": "^0.35.5",
+    "string-width": "^7.2.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

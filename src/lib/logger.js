@@ -13,6 +13,8 @@ function out() {
     try {
       fs.mkdirSync(paths.home, { recursive: true });
       stream = fs.createWriteStream(paths.logFile, { flags: 'a' });
+      // File errors (e.g. a read-only home) arrive asynchronously.
+      stream.on('error', () => { stream = null; });
     } catch {
       stream = null;
     }
@@ -22,6 +24,8 @@ function out() {
 
 function fmt(arg) {
   if (typeof arg === 'string') return arg;
+  // JSON.parse diagnostics can quote arbitrary fragments of a file or response.
+  if (arg instanceof SyntaxError) return 'SyntaxError';
   if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
   try { return JSON.stringify(arg); } catch { return String(arg); }
 }

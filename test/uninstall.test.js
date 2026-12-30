@@ -55,6 +55,32 @@ describe('uninstall', () => {
     expect(results.every((r) => r.status === 'removed')).toBe(true);
   });
 
+  it('does not recreate storage when a delayed image render resumes after uninstall', async () => {
+    const { withTempImage } = await import('../src/render/chafa.js');
+    await withTempImage(Buffer.from('ordinary'), async () => {});
+    mod.performUninstall();
+    const run = vi.fn();
+    await expect(withTempImage(Buffer.from('late'), run)).rejects.toThrow(/unavailable/);
+    expect(run).not.toHaveBeenCalled();
+    expect(fs.existsSync(homeDir)).toBe(false);
+  });
+
+  it('cleans up a partially written renderer input and permits retry', async () => {
+    const { withTempImage } = await import('../src/render/chafa.js');
+    const handle = await fs.promises.open(path.join(root, 'sample'), 'wx');
+    const proto = Object.getPrototypeOf(handle);
+    await handle.close();
+    const write = vi.spyOn(proto, 'writeFile').mockImplementationOnce(async function () {
+      await this.write('partial');
+      throw Object.assign(Error('full'), { code: 'ENOSPC' });
+    });
+    try {
+      await expect(withTempImage(Buffer.from('failed'), () => {})).rejects.toMatchObject({ code: 'ENOSPC' });
+      expect(fs.readdirSync(path.join(homeDir, 'cache'))).toEqual([]);
+    } finally { write.mockRestore(); }
+    expect(await withTempImage(Buffer.from('retry'), file => fs.readFileSync(file, 'utf8'))).toBe('retry');
+  });
+
   it('reports absent targets without throwing', () => {
     const results = mod.performUninstall();
     expect(results.every((r) => r.status === 'absent')).toBe(true);

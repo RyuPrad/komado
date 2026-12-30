@@ -1,9 +1,11 @@
 import { useState, useLayoutEffect, useRef } from 'react';
 import { Box, Text, useInput } from 'ink';
-import TextInput from 'ink-text-input';
+import TextInput from '../TextInput.js';
 import { useUI } from '../../ui-context.js';
 import { login } from '../../sources/mangadex/auth.js';
-import { Header, Spinner, ErrorView, KeyHints } from '../ui.js';
+import { Header, Spinner, KeyHints, ResizeHint } from '../ui.js';
+import { getInkViewport } from '../../lib/layout.js';
+import { displayWidth, sanitizeTerminalText } from '../../lib/text.js';
 
 // MangaDex needs an OAuth2 "personal client" (client id/secret registered at
 // mangadex.org/settings) plus the account's username/password. Secret and
@@ -18,6 +20,12 @@ const FIELDS = [
 export function LoginScreen() {
   const ui = useUI();
   const { setTyping } = ui;
+  const { cols, rows } = getInkViewport(ui.dimensions);
+  const compact = cols < 32;
+  const usable = cols >= 12 && rows >= 4;
+  const labelCols = compact ? 0 : 2 + Math.max(...FIELDS.map(f => displayWidth(f.label)));
+  const oneField = compact || rows < 7;
+  const showInstructions = rows >= 15 && cols >= 57;
   const [vals, setVals] = useState({ clientId: '', clientSecret: '', username: '', password: '' });
   const [idx, setIdx] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -39,7 +47,10 @@ export function LoginScreen() {
     };
   }, [setTyping]);
 
-  const setField = (key) => (v) => setVals((s) => ({ ...s, [key]: v }));
+  const setField = (key) => (v) => {
+    setError(null);
+    setVals((s) => ({ ...s, [key]: v }));
+  };
 
   const submit = async () => {
     if (busy || request.current || !mounted.current) return;
@@ -71,48 +82,55 @@ export function LoginScreen() {
     }
   };
 
-  useInput((input, key) => {
+  const cancel = () => {
     if (!mounted.current) return;
-    if (key.escape) {
-      mounted.current = false;
-      const ctrl = request.current;
-      request.current = null;
-      ctrl?.abort();
-      ui.goBack();
-      return;
-    }
-    if (busy) return;
-    if (key.tab || key.downArrow) setIdx((i) => (i + 1) % FIELDS.length);
-    else if (key.upArrow) setIdx((i) => (i - 1 + FIELDS.length) % FIELDS.length);
-  });
+    mounted.current = false;
+    const ctrl = request.current;
+    request.current = null;
+    ctrl?.abort();
+    ui.goBack();
+  };
+  // A pending request or resize hint has no active editor. Escape must
+  // still cancel the request immediately, even while the pane is tiny.
+  useInput((_input, key) => {
+    if (key.escape) cancel();
+  }, { isActive: busy || !usable });
 
+  if (!usable) return <ResizeHint />;
   return (
-    <Box flexDirection="column">
-      <Header title="Log in to MangaDex" subtitle="OAuth2 personal client" />
-      <Box flexDirection="column" marginBottom={1}>
-        <Text dimColor>Create a personal client at mangadex.org/settings → API Clients,</Text>
-        <Text dimColor>then enter its id + secret with your MangaDex login below.</Text>
-        <Text dimColor>(A new client may need staff approval before it works.)</Text>
-      </Box>
-      {FIELDS.map((f, i) => (
-        <Box key={f.key}>
-          <Box width={16}>
-            <Text color={i === idx ? 'cyanBright' : undefined}>{`${i === idx ? '› ' : '  '}${f.label}`}</Text>
-          </Box>
-          <Text dimColor>: </Text>
-          <TextInput
-            value={vals[f.key]}
-            onChange={setField(f.key)}
-            onSubmit={submit}
-            focus={i === idx && !busy}
-            mask={f.mask ? '*' : undefined}
-            placeholder={i === idx ? 'type…' : ''}
-          />
+    <Box flexDirection="column" width={cols}>
+      {!oneField && <Header title="Log in to MangaDex" subtitle="OAuth2 personal client" compact={!showInstructions} />}
+      {showInstructions && (
+        <Box flexDirection="column" marginBottom={1}>
+          <Text dimColor>Get a personal client at mangadex.org/settings → API Clients.</Text>
+          <Text dimColor>Use its ID and secret with your MangaDex login.</Text>
+          <Text dimColor>New clients may need staff approval.</Text>
         </Box>
-      ))}
-      {busy ? <Box marginTop={1}><Spinner label="Signing in" /></Box> : null}
-      {error ? <Box marginTop={1}><ErrorView error={error} /></Box> : null}
-      <KeyHints hints={[['enter', 'next / submit'], ['tab ↑↓', 'fields'], ['esc', 'cancel']]} />
+      )}
+      {FIELDS.map((f, i) => {
+        if (oneField && idx !== i) return null;
+        return (
+          <Box key={f.key} flexDirection={oneField ? 'column' : 'row'}>
+            <Box width={oneField ? cols : labelCols} flexShrink={0}>
+              <Text wrap="truncate-end" color={i === idx ? 'cyanBright' : undefined}>
+                {oneField ? `${i + 1}/4 ${f.label}` : `${i === idx ? '› ' : '  '}${f.label}`}
+              </Text>
+            </Box>
+            {!oneField && <Text dimColor>: </Text>}
+            <Box height={1}>
+              <TextInput width={oneField ? cols : cols - labelCols - 2}
+                value={vals[f.key]} onChange={setField(f.key)} onSubmit={submit}
+                onEscape={cancel} onField={step => setIdx(i => (i + step + FIELDS.length) % FIELDS.length)}
+                onInvalidPaste={() => setError(new Error('Paste one field at a time.'))}
+                focus={i === idx && !busy} mask={f.mask ? '*' : undefined}
+                placeholder={i === idx ? 'type…' : ''} />
+            </Box>
+          </Box>
+        );
+      })}
+      {busy ? <Spinner label="Signing in" /> : null}
+      {error && <Text color="red" bold wrap="truncate-end">{sanitizeTerminalText(error.message || 'Sign-in failed.')}</Text>}
+      <KeyHints compact hints={[['enter', 'next / submit'], ['tab ↑↓', 'fields'], ['esc', 'cancel']]} />
     </Box>
   );
 }

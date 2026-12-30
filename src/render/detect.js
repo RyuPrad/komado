@@ -55,6 +55,18 @@ export function pickInlineBackend(config, caps = detectCapabilities()) {
 // Cycle order for the in-reader "switch renderer" key.
 export const RENDERER_CYCLE = ['auto', 'halfblock', 'chafa'];
 
+// tmux can answer DA1 itself even when it discards every sixel frame
+// on the way to the attached terminal. An unknown feature list (older
+// versions or no client) leaves the terminal's probe result in charge.
+export function tmuxForwardsSixel(run = execFileSync) {
+  try {
+    const features = run('tmux', ['display-message', '-p', '#{client_termfeatures}'], {
+      encoding: 'utf8', timeout: 500, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return !features || features.split(/[, :]+/).includes('sixel');
+  } catch { return true; }
+}
+
 // Actively ask the terminal what it supports by emitting a kitty-graphics
 // support query (APC G) + primary Device Attributes (DA1), then reading the
 // replies. DA1 returns ";4" when sixel is supported; a kitty ";OK" reply means
@@ -89,7 +101,9 @@ export async function probeTerminal({ timeoutMs = 350 } = {}) {
       const areaCh = buf.match(/\x1b\[8;(\d+);(\d+)t/); // CSI 8 ; rows ; cols t
       /* eslint-enable no-control-regex */
 
-      const sixel = da ? da[1].split(';').includes('4') : false;
+      const advertised = da ? da[1].split(';').includes('4') : false;
+      const tmuxBlocked = advertised && !!process.env.TMUX && !tmuxForwardsSixel();
+      const sixel = advertised && !tmuxBlocked;
       let cellW = null;
       let cellH = null;
       if (cell) {
@@ -106,7 +120,7 @@ export async function probeTerminal({ timeoutMs = 350 } = {}) {
       if (!(cellW > 2 && cellW < 64)) cellW = null; // ignore absurd values
       if (!(cellH > 2 && cellH < 96)) cellH = null;
 
-      resolve({ queried: true, sixel, kitty, cellW, cellH });
+      resolve({ queried: true, sixel, kitty, cellW, cellH, tmuxBlocked });
     }, timeoutMs);
   });
 }

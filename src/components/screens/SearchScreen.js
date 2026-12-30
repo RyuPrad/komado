@@ -1,6 +1,7 @@
+import { actionFor, inkKey, keyLabel } from '../../lib/shortcuts.js';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { Box, Text, useInput } from 'ink';
-import TextInput from 'ink-text-input';
+import TextInput from '../TextInput.js';
 import { useUI } from '../../ui-context.js';
 import { getSource } from '../../sources/index.js';
 import { List } from '../List.js';
@@ -13,22 +14,24 @@ const PAGE = 20;
 export function SearchScreen({ params }) {
   const { sourceId, mode } = params;
   const ui = useUI();
+  const saved = ui.view;
   const source = getSource(sourceId);
   const { setTyping } = ui;
-  const [query, setQuery] = useState('');
-  const [submitted, setSubmitted] = useState(mode === 'browse' ? '' : null);
+  const [query, setQuery] = useState(saved?.submitted ?? '');
+  const [warnings, setWarnings] = useState(saved?.warnings ?? []);
+  const [submitted, setSubmitted] = useState(saved?.submitted ?? (mode === 'browse' ? '' : null));
   const [revision, setRevision] = useState(0);
-  const [results, setResults] = useState([]);
-  const [pagination, setPagination] = useState(null);
-  const [highlighted, setHighlighted] = useState(0);
-  const [loading, setLoading] = useState(mode === 'browse');
-  const [error, setError] = useState(null);
-  const [focusInput, setFocusInput] = useState(mode !== 'browse');
+  const [results, setResults] = useState(saved?.results ?? []);
+  const [pagination, setPagination] = useState(saved?.pagination ?? null);
+  const [highlighted, setHighlighted] = useState(saved?.index ?? 0);
+  const [loading, setLoading] = useState(!saved && mode === 'browse');
+  const [error, setError] = useState(saved?.error ?? null);
+  const [focusInput, setFocusInput] = useState(!saved && mode !== 'browse');
   const activeRequest = useRef(null);
-  const failedRequest = useRef(null);
+  const failedRequest = useRef(saved?.failed ?? null);
   const mounted = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setTyping(focusInput);
     return () => setTyping(false);
   }, [focusInput, setTyping]);
@@ -47,6 +50,7 @@ export function SearchScreen({ params }) {
       if (activeRequest.current !== request) return;
       setResults((prev) => (append ? [...prev, ...res.data] : res.data));
       setPagination(res.pagination);
+      if (!append) setWarnings(res.meta?.warnings || []);
     } catch (err) {
       if (activeRequest.current !== request) return;
       failedRequest.current = { q, offset, append };
@@ -70,13 +74,14 @@ export function SearchScreen({ params }) {
   }, [source]);
 
   useEffect(() => {
-    if (mode === 'browse') fetchPage('', 0, false);
-  }, [mode, fetchPage]);
+    if (!saved && mode === 'browse') fetchPage('', 0, false);
+  }, [mode, fetchPage, saved]);
 
   const onSubmit = () => {
     setSubmitted(query);
     setRevision((value) => value + 1);
     setResults([]);
+    setWarnings([]);
     setPagination(null);
     setHighlighted(0);
     setFocusInput(false);
@@ -93,16 +98,29 @@ export function SearchScreen({ params }) {
     fetchPage(submitted ?? '', nextOffset, true);
   }, [focusInput, loading, error, hasMore, results.length, highlighted, submitted, nextOffset, fetchPage]);
 
+  const { cols, rows } = getInkViewport(ui.dimensions);
+  const usable = rows >= 3 && cols >= 8;
+  const cancel = () => {
+    // Keep the title aligned with the query for pagination and retry.
+    if (submitted == null) return ui.goBack?.();
+    setQuery(submitted);
+    setFocusInput(false);
+  };
   useInput((input, key) => {
-    if (!focusInput && input === '/') setFocusInput(true);
-    else if (focusInput && key.escape) setFocusInput(false);
-    else if (!focusInput && input === 'r' && error && !activeRequest.current) {
+    if (ui.blocked) return;
+    if (focusInput) {
+      if (!usable && key.escape) cancel();
+      return;
+    }
+    const action = actionFor('search', inkKey(input, key), ui.config);
+    if (action === 'search') setFocusInput(true);
+    else if (action === 'retry' && (error || warnings.length) && !activeRequest.current) {
       const failed = failedRequest.current;
       if (failed) fetchPage(failed.q, failed.offset, failed.append);
+      else if (warnings.length) onSubmit();
     }
   });
 
-  const { cols, rows } = getInkViewport(ui.dimensions);
   const compact = rows < 14;
   const showHeader = rows >= 4;
   const showInput = focusInput || rows >= 4;
@@ -110,15 +128,22 @@ export function SearchScreen({ params }) {
   const footerRows = compact ? 1 : 2;
   const listMargin = compact ? 0 : 1;
   const available = rows - headerRows - Number(showInput) - footerRows - listMargin;
-  const showStatus = (loading || error) && available >= 2;
+  const warning = warnings.length ? warnings[0] + (warnings.length > 1 ? ' (+' + (warnings.length - 1) + ')' : '') : '';
+  const showStatus = Boolean(loading || error || warning) && available >= 2;
   const listBudget = Math.max(1, available - Number(showStatus));
   const showPosition = listBudget > 1 && results.length > listBudget;
   const listHeight = listBudget - Number(showPosition);
   const hints = focusInput
-    ? [['enter', 'search'], ['esc', 'to results']]
-    : [...(error ? [['r', 'retry']] : []), ['↑↓', 'move'], ['enter', 'open'], ['/', 'search'], ['esc', 'back']];
+    ? [['enter', 'search'], ['esc', submitted == null ? 'back' : 'cancel']]
+    : [...(error || warning ? [['@retry', 'retry']] : []), ['@move', 'move'], ['@select', 'open'], ['@search', 'search'], ['@back', 'back']];
 
-  if (rows < 3 || cols < 8) return <ResizeHint />;
+  const empty = loading || error ? ' ' : warning
+    ? 'Check Settings > Library, then retry.'
+    : sourceId === 'local' && ui.config?.localLibraryPaths?.length === 0
+      ? 'Add a folder in Settings > Library.'
+      : submitted === '' ? 'Nothing found.' : `No results for "${sanitizeTerminalText(submitted)}".`;
+
+  if (!usable) return <ResizeHint />;
 
   return (
     <Box flexDirection="column" width={cols}>
@@ -130,21 +155,27 @@ export function SearchScreen({ params }) {
         <Box height={1}>
           <Text color={focusInput ? 'cyanBright' : 'gray'}>{focusInput ? '› ' : '  '}</Text>
           <Text wrap="truncate-end">
-            <TextInput value={query} onChange={setQuery} onSubmit={onSubmit} focus={focusInput}
+            <TextInput key={focusInput ? 'editing' : 'settled'} width={cols - 2} value={query} onChange={setQuery} onSubmit={onSubmit}
+              onEscape={cancel} focus={focusInput && !ui.blocked}
               placeholder={sourceId === 'local' ? 'type to filter…' : 'type a title, enter to search…'} />
           </Text>
         </Box>
       ) : null}
       {showStatus ? error
-        ? <Text color="red" wrap="truncate-end">{sanitizeTerminalText(`r retry · ${error.message || 'Loading failed'}`)}</Text>
-        : <Spinner label="Loading" />
+        ? <Text color="red" wrap="truncate-end">{sanitizeTerminalText(`${keyLabel('retry', ui.config, 'search', true)} retry · ${error.message || 'Loading failed'}`)}</Text>
+        : loading ? <Spinner label="Loading" />
+        : <Text color="yellow" wrap="truncate-end">{sanitizeTerminalText(warning)}</Text>
         : null}
       {submitted !== null ? (
         <Box flexDirection="column" marginTop={listMargin}>
           <List key={revision} items={results} isActive={!focusInput} height={listHeight} showPosition={showPosition}
-            onSelect={(m) => ui.navigate('manga', { sourceId, manga: m })}
+            initialIndex={highlighted}
+            onSelect={(m, index) => {
+              ui.remember?.({ results, pagination, index, error, failed: failedRequest.current, submitted, warnings });
+              ui.navigate('manga', { sourceId, manga: m });
+            }}
             onHighlight={(_item, index) => setHighlighted(index)}
-            emptyText={loading || error ? ' ' : submitted === '' ? 'Nothing found.' : `No results for "${sanitizeTerminalText(submitted)}".`}
+            emptyText={empty}
             renderItem={(m, active) => (
               <Text key={m.key} inverse={active} color={active ? 'cyanBright' : undefined} wrap="truncate-end">
                 {truncateWidth(sanitizeTerminalText(` ${m.title}  ${m.source === 'local' ? `${m.chaptersCount ?? '?'} ch` : m.status || ''}`), cols)}

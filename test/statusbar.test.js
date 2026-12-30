@@ -63,6 +63,29 @@ describe('renderStatusBar', () => {
     expect(p).toContain(' 11/94 ');
   });
 
+  it('reserves space for a sanitized badge without displacing the page number', () => {
+    for (const cols of [20, 32, 54, 80, 120]) {
+      const output = bar({ cols, title: '日本語', badge: 'Claude\n#abcd approve? +1', tone: 'attention' });
+      const text = plain(output);
+      expect(displayWidth(text)).toBe(cols);
+      expect(text).toContain('Claud');
+      expect(text.endsWith(' 11/94 ')).toBe(true);
+      expect(text).not.toContain('\n');
+      expect(output).toContain('48;5;221');
+    }
+  });
+
+  it('retains help and alerts when a long title leaves no space for the full legend', () => {
+    const text = plain(bar({
+      cols: 64, title: '漫画'.repeat(20), badge: 'Claude #abcd done',
+      hints: [...HINTS, { keys: 'i', label: 'alerts', essential: true }, { keys: '?', label: 'help', essential: true }],
+    }));
+    expect(displayWidth(text)).toBe(64);
+    expect(text).toContain('i alerts  ? help');
+    expect(text).not.toContain('a/d');
+    expect(text).toContain('Claude #abcd done');
+  });
+
   it('truncates the chapter info before touching hints', () => {
     const p = plain(bar({ cols: 75 }));
     expect(p).toContain('…');
@@ -129,4 +152,10 @@ describe('hintLine', () => {
   it('sanitizes hint text while retaining its own style sequences', () => {
     expect(plain(hintLine([{ keys: 'q\n', label: 'back\x1b' }]))).toBe('q  back ');
   });
+});
+
+it.each(['👍🏽', '👩‍💻', '🇨🇦'])('keeps %s intact when clipping metadata to a terminal row', glyph => {
+  expect(displayWidth(glyph)).toBe(2);
+  expect(truncateWidth('a' + glyph + 'xyz', 4)).toBe('a' + glyph + '…');
+  expect(truncateWidth('a' + glyph + 'xyz', 3)).toBe('a…');
 });

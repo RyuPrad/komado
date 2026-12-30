@@ -1,32 +1,43 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { writeFile, unlink, mkdir } from 'node:fs/promises';
+import { open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { paths } from '../config.js';
+import { paths, cacheDirectoryAvailable, ensureCacheDir } from '../config.js';
+import { isPersistenceDisabled } from '../state/store.js';
 import { detectCapabilities } from './detect.js';
 import { orientedSize } from './geometry.js';
 
 const execFileAsync = promisify(execFile);
 
-let dirReady = false;
-async function ensureTempDir() {
-  if (dirReady) return;
-  await mkdir(paths.cacheDir, { recursive: true });
-  dirReady = true;
+// Newer chafa can open the controlling tty even with piped stdio, stealing
+// reader input during a prefetch or resize. We already probed and sized the
+// viewport. Check flag support once, since chafa 1.14 rejects --probe.
+let probeArgs;
+export function capturedChafaArgs() {
+  if (!probeArgs) {
+    const help = spawnSync('chafa', ['--help'], { encoding: 'utf8', timeout: 1500 });
+    probeArgs = /--probe[= ]/.test(help.stdout || '') ? ['--probe', 'off'] : [];
+  }
+  return probeArgs;
 }
 
 async function withTempImage(buffer, fn) {
-  await ensureTempDir();
+  if (isPersistenceDisabled() || !ensureCacheDir()) {
+    throw Error('Cache folder unavailable. Check the folder and its permissions.');
+  }
   const file = path.join(
     paths.cacheDir,
     `chafa-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.png`,
   );
-  await writeFile(file, buffer);
+  // Only remove a file we exclusively created, even if the write stops
+  // halfway through (for example when the device runs out of space).
+  const handle = await open(file, 'wx', 0o600);
   try {
+    try { await handle.writeFile(buffer); } finally { await handle.close(); }
     return await fn(file);
   } finally {
-    unlink(file).catch(() => {});
+    if (cacheDirectoryAvailable()) await unlink(file).catch(() => {});
   }
 }
 
@@ -49,7 +60,7 @@ export async function renderChafaSymbols(buffer, { cols = 80, maxRows } = {}) {
   const stdout = await withTempImage(image, (file) =>
     execFileAsync(
       'chafa',
-      ['--format', 'symbols', '--colors', 'full', '--size', `${cols}x${rows}`, file],
+      [...capturedChafaArgs(), '--format', 'symbols', '--colors', 'full', '--size', `${cols}x${rows}`, file],
       { maxBuffer: 96 * 1024 * 1024 },
     ).then((r) => r.stdout),
   );

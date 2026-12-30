@@ -5,9 +5,11 @@ import { displayWidth } from '../src/lib/text.js';
 import { createCache } from '../src/lib/cache.js';
 
 const mocks = vi.hoisted(() => ({
+  generation: 0,
   source: { label: 'Fixture catalog', search: vi.fn(), getFollows: vi.fn() },
 }));
 vi.mock('../src/sources/index.js', () => ({ getSource: () => mocks.source }));
+vi.mock('../src/sources/mangadex/auth.js', () => ({ getSessionGeneration: () => mocks.generation }));
 
 const { SearchScreen } = await import('../src/components/screens/SearchScreen.js');
 const { LibraryScreen } = await import('../src/components/screens/LibraryScreen.js');
@@ -46,10 +48,11 @@ function mount(Screen, params, dimensions = { cols: 80, rows: 24 }) {
 }
 async function key(view, input) {
   view.stdin.write(input);
-  await sleep(25);
+  await sleep(input === '\x1b' ? 65 : 25);
 }
 
 beforeEach(() => {
+  mocks.generation = 0;
   mocks.source.search.mockReset();
   mocks.source.getFollows.mockReset();
 });
@@ -219,5 +222,107 @@ describe.each([
     expect(lines.every((line) => displayWidth(line) <= 26)).toBe(true);
     await key(view, '\r');
     expect(view.navigate.mock.calls[0][1].manga.id).toBe(`日本語の長いタイトル${limit - 1}`);
+  });
+});
+
+it('drops private follows while idle after another window signs out', async () => {
+  mocks.source.getFollows.mockResolvedValueOnce(page('private', 0, 32, 2))
+    .mockRejectedValueOnce(new Error('Sign in again'));
+  const view = mount(LibraryScreen, { sourceId: 'fixture' });
+  await waitFor(() => view.lastFrame().includes('private Manga 0'));
+  mocks.generation++;
+  await vi.waitFor(() => expect(view.lastFrame()).toContain('Sign in again'), { timeout: 2000 });
+  expect(view.lastFrame()).not.toContain('private Manga');
+  expect(mocks.source.getFollows).toHaveBeenCalledTimes(2);
+});
+
+it('discards a pending follows append after the account changes', async () => {
+  const slow = deferred();
+  mocks.source.getFollows.mockResolvedValueOnce(page('old', 0, 32, 64))
+    .mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page('new', 0, 32, 2));
+  const view = mount(LibraryScreen, { sourceId: 'fixture' });
+  await waitFor(() => view.lastFrame().includes('old Manga 0'));
+  await key(view, 'G');
+  await waitFor(() => mocks.source.getFollows.mock.calls.length === 2);
+  mocks.generation++;
+  slow.resolve(page('old', 32, 32, 64));
+  await waitFor(() => view.lastFrame().includes('new Manga 0'));
+  expect(view.lastFrame()).not.toContain('old Manga');
+  expect(mocks.source.getFollows.mock.calls[2][0].offset).toBe(0);
+  await key(view, '\r');
+  expect(view.navigate.mock.calls[0][1].manga.id).toBe('new0');
+});
+
+describe('draft and pagination ownership', () => {
+  const input = { sourceId: 'fixture', mode: 'search' };
+
+  it('cancels a draft without changing the title or next page of the submitted search', async () => {
+    const query = '鋼の錬金術師';
+    mocks.source.search.mockImplementation(async (_q, { offset, limit }) => page('Fullmetal', offset, limit, 33));
+    const view = mount(SearchScreen, input, { cols: 80, rows: 28 });
+    await sleep(25);
+    for (const k of [query, '\r', '/', '\x7f'.repeat(query.length), 'Naruto']) await key(view, k);
+    expect(view.lastFrame()).toContain('Naruto');
+    await key(view, '\x1b');
+    expect(view.lastFrame()).toContain(query);
+    expect(view.lastFrame()).not.toContain('Naruto');
+    await key(view, '\x1b[6~');
+    await waitFor(() => view.lastFrame().includes('/33'));
+    expect(mocks.source.search.mock.calls.map(([q, opts]) => [q, opts.offset])).toEqual([[query, 0], [query, 20]]);
+  });
+
+  it.each([0, 20])('ignores stale Naruto offset %i after Bleach succeeds', async offset => {
+    const slow = deferred();
+    mocks.source.search.mockImplementation((q, opts) => {
+      if (q === 'Naruto' && opts.offset === offset) return slow.promise;
+      return Promise.resolve(page(q, opts.offset, 20, q === 'Bleach' ? 3 : 40));
+    });
+    const view = mount(SearchScreen, input);
+    await sleep(25);
+    for (const k of ['Naruto', '\r', ...(offset ? ['G'] : [])]) await key(view, k);
+    const [name, request] = mocks.source.search.mock.calls.at(-1);
+    expect([name, request.offset]).toEqual(['Naruto', offset]);
+    for (const k of ['/', '\x7f'.repeat(6), 'Bleach', '\r']) await key(view, k);
+    await waitFor(() => view.lastFrame().includes('Bleach Manga 0'));
+    expect(request.signal.aborted).toBe(true);
+    slow.resolve(page('Naruto', offset, 20, 40));
+    await sleep(30);
+    await key(view, 'G');
+    expect(view.lastFrame()).not.toContain('Naruto');
+    await key(view, '\r');
+    expect(view.navigate.mock.calls[0][1].manga.id).toBe('Bleach2');
+  });
+
+  it('abandons a pending append on navigation away, even if the source resolves anyway', async () => {
+    const slow = deferred();
+    mocks.source.search.mockResolvedValueOnce(page('old', 0, 20, 40))
+      .mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page('new', 0, 20, 3));
+    const old = mount(SearchScreen, { ...input, mode: 'browse' });
+    await waitFor(() => old.lastFrame().includes('old Manga 0'));
+    await key(old, 'G');
+    const request = mocks.source.search.mock.calls[1][1];
+    old.unmount();
+    expect(request.signal.aborted).toBe(true);
+    const next = mount(SearchScreen, { ...input, mode: 'browse' });
+    await waitFor(() => next.lastFrame().includes('new Manga 0'));
+    slow.resolve(page('old', 20, 20, 40));
+    await key(next, 'G');
+    await key(next, '\r');
+    expect(old.navigate).not.toHaveBeenCalled();
+    expect(next.navigate.mock.calls[0][1].manga.id).toBe('new2');
+  });
+
+  it('keeps good titles usable when a local folder is missing and retries on demand', async () => {
+    mocks.source.search.mockResolvedValueOnce({
+      ...page('Book', 0, 20, 3), meta: { warnings: ['Missing folder. Check or reconnect /missing'] },
+    }).mockResolvedValueOnce(page('Mounted', 0, 20, 4));
+    const view = mount(SearchScreen, { sourceId: 'local', mode: 'browse' });
+    await waitFor(() => view.lastFrame().includes('Missing folder'));
+    expect(view.lastFrame()).toContain('Book Manga 0');
+    await key(view, '\r');
+    expect(view.navigate.mock.calls[0][1].manga.id).toBe('Book0');
+    await key(view, 'r');
+    await waitFor(() => view.lastFrame().includes('Mounted Manga 0'));
+    expect(view.lastFrame()).not.toContain('Missing folder');
   });
 });

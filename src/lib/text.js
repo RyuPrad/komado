@@ -1,3 +1,8 @@
+import stringWidth from 'string-width';
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+export const splitGraphemes = value => Array.from(graphemes.segment(value), part => part.segment);
+
 export function truncate(str, max) {
   const s = String(str ?? '');
   if (max <= 1 || s.length <= max) return s;
@@ -11,45 +16,27 @@ export function sanitizeTerminalText(str) {
   return String(str ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
 }
 
-function charWidth(cp) {
-  // Combining marks, variation selectors, ZWJ: zero cells.
-  if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0x200d) return 0;
-  return (cp >= 0x1100 && cp <= 0x115f)   // Hangul jamo
-    || (cp >= 0x2e80 && cp <= 0xa4cf)     // CJK radicals … Yi
-    || (cp >= 0xac00 && cp <= 0xd7a3)     // Hangul syllables
-    || (cp >= 0xf900 && cp <= 0xfaff)     // CJK compatibility
-    || (cp >= 0xfe30 && cp <= 0xfe4f)     // CJK compatibility forms
-    || (cp >= 0xff00 && cp <= 0xff60)     // fullwidth forms
-    || (cp >= 0xffe0 && cp <= 0xffe6)
-    || (cp >= 0x1f300 && cp <= 0x1faff)   // emoji
-    || (cp >= 0x20000 && cp <= 0x3fffd)   // CJK extensions
-    ? 2 : 1;
-}
-
-// Width in terminal CELLS, not code units: CJK/fullwidth glyphs take 2 cells,
-// combining marks 0. Not full wcwidth - just the ranges manga metadata hits -
-// but enough that a Japanese title doesn't undercount by half and shear a
-// fixed-width layout (the viewer status bar pads/truncates by cell count).
+// Use the same width rules as Ink for flags, modifiers and joined emoji.
+// ASCII dominates status bar redraws, so skip segmentation in that case.
+const ascii = /^[ -~]*$/;
 export function displayWidth(str) {
-  let w = 0;
-  for (const ch of String(str ?? '')) w += charWidth(ch.codePointAt(0));
-  return w;
+  const s = String(str ?? '');
+  return ascii.test(s) ? s.length : stringWidth(s);
 }
 
-// truncate(), but in display cells - never cuts a wide glyph in half.
 export function truncateWidth(str, max) {
   const s = String(str ?? '');
   if (displayWidth(s) <= max) return s;
   if (max <= 1) return max === 1 ? '…' : '';
+  if (ascii.test(s)) return s.slice(0, max - 1) + '…';
   let out = '';
-  let w = 0;
-  for (const ch of s) {
-    const cw = charWidth(ch.codePointAt(0));
-    if (w + cw > max - 1) break;
-    out += ch;
-    w += cw;
+  let remaining = max - 1;
+  for (const { segment } of graphemes.segment(s)) {
+    remaining -= displayWidth(segment);
+    if (remaining < 0) break;
+    out += segment;
   }
-  return `${out}…`;
+  return out + '…';
 }
 
 // Compact relative time ("3h ago") in LOCAL time, anchored to now.
@@ -63,4 +50,26 @@ export function relativeTime(ts) {
   if (hrs < 24) return `${hrs}h ago`;
   const days = Math.round(hrs / 24);
   return `${days}d ago`;
+}
+
+export function wrapLines(text, width) {
+  const lines = [];
+  for (const paragraph of text) {
+    let line = '';
+    for (const c of splitGraphemes(sanitizeTerminalText(paragraph))) {
+      if (displayWidth(line + c) > width) {
+        const pos = line.lastIndexOf(' ');
+        if (pos > 0 && c !== ' ') {
+          lines.push(line.slice(0, pos));
+          line = line.slice(pos + 1);
+        } else {
+          lines.push(line);
+          line = '';
+        }
+      }
+      if (line || c !== ' ') line += c;
+    }
+    lines.push(line);
+  }
+  return lines;
 }

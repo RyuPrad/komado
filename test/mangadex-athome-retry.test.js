@@ -81,3 +81,26 @@ describe('mangadex at-home token refresh', () => {
     expect(mocks.mdGet).not.toHaveBeenCalled();
   });
 });
+
+it.each([{ baseUrl: undefined }, { chapter: { hash: 'h', data: 'oops' } },
+  { chapter: { data: ['p.jpg'] } }, { chapter: { hash: 'h', data: [null] } }])(
+  'rejects invalid page metadata and retries with a fresh handout %#', async invalid => {
+    const key = 'bad-' + JSON.stringify(invalid);
+    mocks.mdGet.mockResolvedValueOnce({ ...handout('https://node-a'), ...invalid })
+      .mockResolvedValueOnce(handout('https://node-b'));
+    await expect(md.getPages(key)).rejects.toMatchObject({ name: 'SourceError' });
+    expect((await md.getPages(key))[0].url).toContain('https://node-b/');
+    expect(mocks.mdGet).toHaveBeenCalledTimes(2);
+  },
+);
+
+it('requires a fresh chapter open if a handout extends the old final page', async () => {
+  const next = handout('https://node-b');
+  next.chapter.data.push('more.jpg');
+  mocks.mdGet.mockResolvedValueOnce(handout('https://node-a')).mockResolvedValueOnce(next);
+  mocks.fetch.mockResolvedValueOnce(deadResponse(403)).mockResolvedValueOnce(okResponse(9));
+  const pages = await md.getPages('extended');
+  await expect(md.loadPageBuffer(pages.at(-1))).rejects.toThrow(/chapter changed/);
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  expect(await md.getPages('extended')).toHaveLength(3);
+});

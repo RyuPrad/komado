@@ -3,8 +3,10 @@ import { render } from 'ink-testing-library';
 import { UIContext } from '../src/ui-context.js';
 
 const mocks = vi.hoisted(() => ({
+  config: {},
   getPages: vi.fn(),
   loadPageBuffer: vi.fn(),
+  invalidatePage: vi.fn(),
   renderInline: vi.fn(),
   setProgress: vi.fn(),
   syncChapterRead: vi.fn(),
@@ -15,11 +17,12 @@ vi.mock('../src/sources/index.js', () => ({
   getSource: () => ({
     getPages: (...args) => mocks.getPages(...args),
     loadPageBuffer: (...args) => mocks.loadPageBuffer(...args),
+    invalidatePage: (...args) => mocks.invalidatePage(...args),
     syncChapterRead: (...args) => mocks.syncChapterRead(...args),
   }),
 }));
 vi.mock('../src/state/store.js', () => ({
-  getConfig: () => ({ renderer: 'halfblock' }),
+  getConfig: () => ({ renderer: 'halfblock', ...mocks.config }),
   setProgress: (...args) => mocks.setProgress(...args),
 }));
 vi.mock('../src/render/image.js', () => ({
@@ -69,14 +72,105 @@ function renderReader(readerParams = params) {
 }
 
 beforeEach(() => {
+  mocks.config = {};
   mocks.getPages.mockReset().mockResolvedValue(pages);
   mocks.loadPageBuffer.mockReset();
+  mocks.invalidatePage.mockReset();
   mocks.renderInline.mockReset().mockImplementation(async (buf) => ({
     lines: [`rendered-${buf.toString()}`],
   }));
   mocks.setProgress.mockReset();
   mocks.syncChapterRead.mockReset();
   mocks.imageSize.mockReset().mockResolvedValue({ width: 800, height: 10000 });
+});
+
+describe('ReaderScreen controls', () => {
+  it.each(['imageSize', 'renderInline', 'loadPageBuffer'])('invalidates only downloaded bytes after a %s failure', async stage => {
+    const buf = Buffer.from('corrupt');
+    mocks.config = { defaultFit: true };
+    mocks.getPages.mockResolvedValue([pages[0]]);
+    mocks.loadPageBuffer.mockResolvedValue(buf);
+    mocks[stage].mockRejectedValueOnce(new Error('test failure'));
+    const { lastFrame, unmount } = renderReader();
+    try {
+      await waitFor(() => lastFrame().includes('test failure'));
+      if (stage === 'loadPageBuffer') expect(mocks.invalidatePage).not.toHaveBeenCalled();
+      else expect(mocks.invalidatePage).toHaveBeenCalledWith(pages[0], buf);
+      expect(mocks.setProgress).not.toHaveBeenCalled();
+    } finally { unmount(); }
+  });
+
+  it('advances on a complete unmodified click in the body and ignores chrome and drags', async () => {
+    vi.stubEnv('KOMADO_NO_MOUSE', '0');
+    mocks.loadPageBuffer.mockImplementation(async (page) => Buffer.from(page.index ? 'B' : 'A'));
+    const { lastFrame, stdin, unmount } = renderReader();
+    try {
+      await waitFor(() => lastFrame().includes('rendered-A'));
+      for (const [x, y] of [[0, 2], [81, 4], [2, 1], [3, 22], [3, 23]]) {
+        stdin.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
+      }
+      stdin.write('\x1b[<0;4;4M\x1b[<0;5;4m');
+      stdin.write('\x1b[<0;4;4M\x1b[<32;5;4M\x1b[<0;4;4m');
+      stdin.write('\x1b[<4;4;4M\x1b[<4;4;4m');
+      stdin.write('\x1b[<0;80;'); // outer margin of the reading area
+      expect(lastFrame()).toContain('rendered-A');
+      stdin.write('21M\x1b[<0;80;21m');
+      await waitFor(() => lastFrame().includes('rendered-B'));
+      await waitFor(() => mocks.setProgress.mock.calls.length === 2);
+      expect(mocks.setProgress.mock.calls.map(([, value]) => value.page)).toEqual([0, 1]);
+    } finally {
+      unmount();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('uses configured controls, keeps the image anchor through resizing and restores it after panels', async () => {
+    const events = new Set();
+    let snapshot = { badge: 'Working', tone: 'working', alerts: [] };
+    const monitor = {
+      subscribe: (fn) => { events.add(fn); return () => events.delete(fn); },
+      getSnapshot: () => snapshot,
+      acknowledge: vi.fn(),
+    };
+    mocks.config = { clickToAdvance: false, shortcuts: { scrollDown: ['v'] } };
+    mocks.loadPageBuffer.mockImplementation(async (page) => Buffer.from(page.index ? 'B' : 'A'));
+    mocks.renderInline.mockImplementation(async (_, { cols }) => ({
+      lines: Array.from({ length: cols }, (_unused, i) => `row-${i}.`),
+    }));
+    const view = (cols) => (
+      <UIContext.Provider value={{ dimensions: { cols, rows: 24 }, monitor }}>
+        <ReaderScreen params={params} />
+      </UIContext.Provider>
+    );
+    const { lastFrame, stdin, rerender, unmount } = render(view(82));
+    try {
+      await waitFor(() => lastFrame().includes('row-0.'));
+      stdin.write('jvv\x1b[<0;4;4M\x1b[<0;4;4m');
+      await waitFor(() => lastFrame().includes('row-2.') && !lastFrame().includes('row-1.'));
+      for (const [width, top] of [[42, 1], [22, 0], [82, 2]]) {
+        rerender(view(width));
+        await waitFor(() => lastFrame().split('\n')[1]?.includes(`row-${top}.`));
+      }
+      expect(mocks.setProgress).toHaveBeenCalledTimes(1);
+      const before = mocks.renderInline.mock.calls.length;
+      const saves = mocks.setProgress.mock.calls.length;
+      snapshot = { badge: 'Needs input', tone: 'attention', alerts: ['Approve this?'] };
+      for (const notify of events) notify();
+      await waitFor(() => lastFrame().includes('Needs input'));
+      for (const [key, title] of [['?', 'Reader shortcuts'], ['i', 'Approve this?']]) {
+        stdin.write(key);
+        await waitFor(() => lastFrame().includes(title));
+        stdin.write('l');
+        stdin.write(key);
+        await waitFor(() => lastFrame().split('\n')[1]?.includes('row-2.'));
+      }
+      expect(monitor.acknowledge).toHaveBeenCalledTimes(1);
+      expect(mocks.setProgress).toHaveBeenCalledTimes(saves);
+      expect(mocks.renderInline).toHaveBeenCalledTimes(before);
+    } finally {
+      unmount();
+    }
+  });
 });
 
 describe('ReaderScreen prefetch', () => {
@@ -248,6 +342,39 @@ describe('ReaderScreen cross-chapter prefetch', () => {
   );
   beforeEach(() => {
     mocks.loadPageBuffer.mockImplementation(async (descriptor) => Buffer.from(descriptor.id));
+  });
+
+  it.each(['revision', 'cacheKey'])('ignores prefetched artwork after a changed %s', async field => {
+    let revision = 'old';
+    mocks.getPages.mockImplementation(async id => (
+      id === 'c1' ? pagesFor(id, 1) : [{ id: revision, [field]: revision, index: 0 }]
+    ));
+    const { lastFrame, stdin, unmount } = renderReader(twoChapters);
+    try {
+      await waitFor(() => lastFrame().includes('rendered-c1-0'));
+      await waitFor(() => mocks.renderInline.mock.calls.some(([buf]) => buf.toString() === 'old'));
+      revision = 'new';
+      stdin.write('n');
+      await waitFor(() => lastFrame().includes('rendered-new'));
+      await waitFor(() => mocks.setProgress.mock.calls.length === 2);
+      expect(mocks.setProgress.mock.calls.map(([, value]) => value.chapterId)).toEqual(['c1', 'c2']);
+    } finally { unmount(); }
+  });
+
+  it.each([['\x1b[D', 2], ['p', 0]])('resolves %j against the previous chapter’s page count', async (key, target) => {
+    const previous = deferred();
+    mocks.getPages.mockImplementation(async (id) => id === 'c1' ? previous.promise : pagesFor(id, 2));
+    const { lastFrame, stdin, unmount } = renderReader({ ...twoChapters, chapterIndex: 1 });
+    try {
+      await waitFor(() => lastFrame().includes('rendered-c2-0') && mocks.setProgress.mock.calls.length === 1);
+      stdin.write(key);
+      await waitFor(() => mocks.getPages.mock.calls.some(([id]) => id === 'c1'));
+      stdin.write('l'); // still waiting for the new chapter
+      previous.resolve(pagesFor('c1', 3));
+      await waitFor(() => lastFrame().includes(`rendered-c1-${target}`) && mocks.setProgress.mock.calls.length >= 2);
+      expect(mocks.setProgress.mock.calls.map(([, entry]) => [entry.chapterId, entry.page]))
+        .toEqual([['c2', 0], ['c1', target]]);
+    } finally { unmount(); }
   });
 
   it('renders the next chapter\'s first page from a last page and reuses it on arrival', async () => {

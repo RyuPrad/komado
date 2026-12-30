@@ -42,7 +42,8 @@ function parseKeys(input, { final = false } = {}) {
         break;
       }
     } else {
-      i += 2; // Alt+<key> / unknown escape - skip both bytes
+      // Alt plus an astral glyph must not leave a lone low surrogate.
+      i += s.codePointAt(i + 1) > 0xffff ? 3 : 2;
     }
   }
   return { tokens: out, rest: '' };

@@ -16,7 +16,7 @@ export function endRequestSession(session) {
 function joinSignals(signals) {
   const active = signals.filter(Boolean);
   if (typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any(active), cleanup: () => {}, native: true };
+    return { signal: AbortSignal.any(active), cleanup: () => {} };
   }
   // AbortSignal.any arrived in Node 20.3; retain support for earlier Node 20.
   const ctrl = new AbortController();
@@ -33,38 +33,69 @@ function joinSignals(signals) {
   const cleanup = () => {
     for (const [signal, listener] of listeners) signal.removeEventListener('abort', listener);
   };
-  return { signal: ctrl.signal, cleanup, native: false };
+  return { signal: ctrl.signal, cleanup };
 }
 
-function keepBodySignal(response, cleanup) {
+// fetch resolves at the headers. Retain the deadline and cancellation through
+// the final body byte without buffering chapter images or replaying writes.
+function keepBodySignal(response, signal, cleanup) {
   if (!response.body?.getReader) {
     cleanup();
     return response;
   }
   const reader = response.body.getReader();
+  let abort;
+  let finished = false;
+  function finish() {
+    finished = true;
+    signal.removeEventListener('abort', abort);
+    cleanup();
+  }
   const body = new ReadableStream({
+    start(controller) {
+      abort = () => {
+        finish();
+        controller.error(signal.reason);
+        reader.cancel(signal.reason).catch(() => {});
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    },
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
-        if (done) { cleanup(); controller.close(); }
+        if (finished) return;
+        if (done) { finish(); controller.close(); }
         else controller.enqueue(value);
-      } catch (err) {
-        cleanup();
-        controller.error(err);
+      } catch {
+        if (finished) return;
+        finish();
+        controller.error(new SourceError('Could not read the response body.'));
       }
     },
     async cancel(reason) {
-      try { await reader.cancel(reason); } finally { cleanup(); }
+      finish();
+      await reader.cancel(reason);
     },
   });
   const wrapped = new Response(body, {
     status: response.status, statusText: response.statusText, headers: response.headers,
   });
-  // Preserve fetch metadata when the Node 20.0–20.2 fallback wraps its body.
+  // Preserve fetch metadata when wrapping the body.
   for (const key of ['url', 'redirected', 'type']) {
     Object.defineProperty(wrapped, key, { value: response[key] });
   }
   return wrapped;
+}
+
+function retryDelay(header, fallback) {
+  const value = header?.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (/^[A-Za-z]{3,},? /.test(value)) {
+    const date = Date.parse(value);
+    if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  }
+  return fallback();
 }
 
 function sleep(ms, signal) {
@@ -93,6 +124,7 @@ export async function fetchWithBackoff(url, options = {}) {
     maxDelayMs = 8_000,
     timeoutMs = 20_000,
     signal: extSignal,
+    beforeAttempt,
     ...fetchOpts
   } = options;
   const sessionSignal = requestSession?.signal;
@@ -102,54 +134,81 @@ export async function fetchWithBackoff(url, options = {}) {
   };
 
   let attempt = 0;
+  const backoff = () => Math.min(maxDelayMs, baseDelayMs * 2 ** attempt + Math.random() * 200);
   for (;;) {
+    if (extSignal?.aborted) throw extSignal.reason;
     if (sessionSignal?.aborted) throw sessionSignal.reason;
+    // A delayed retry must still have permission to send the request.
+    beforeAttempt?.();
     const ctrl = new AbortController();
     const joined = joinSignals([ctrl.signal, extSignal, sessionSignal]);
     let bodyOwnsCleanup = false;
-    const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(new SourceError(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      joined.cleanup();
+    };
 
     try {
       const res = await fetch(url, { ...fetchOpts, signal: joined.signal });
 
       if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-        const retryAfter = Number(res.headers.get('retry-after'));
-        const delay = Number.isFinite(retryAfter) && retryAfter > 0
-          ? retryAfter * 1000
-          : Math.min(maxDelayMs, baseDelayMs * 2 ** attempt) + Math.random() * 200;
-        attempt += 1;
-        // Release the abandoned response's connection instead of leaving it to GC.
-        try { await res.body?.cancel(); } catch { /* already consumed - ignore */ }
-        await wait(delay);
-        continue;
+        const delay = retryDelay(res.headers.get('retry-after'), backoff);
+        // Node converts an overflowing timer to 1 ms. Surface the server's
+        // response instead of immediately hammering a rate-limited service.
+        if (delay <= 0x7fff_ffff) {
+          attempt += 1;
+          try { await res.body?.cancel(); } catch { /* already consumed - ignore */ }
+          cleanup();
+          await wait(delay);
+          continue;
+        }
       }
-      if (!joined.native) {
-        bodyOwnsCleanup = true;
-        return keepBodySignal(res, joined.cleanup);
-      }
-      return res;
-    } catch (err) {
+      const wrapped = keepBodySignal(res, joined.signal, cleanup);
+      bodyOwnsCleanup = true;
+      timer.unref?.(); // an abandoned response must not hold an otherwise idle CLI open
+      return wrapped;
+    } catch {
       // Caller cancelled - propagate without retrying.
-      if (extSignal?.aborted || sessionSignal?.aborted) throw err;
+      if (extSignal?.aborted) throw extSignal.reason;
+      if (sessionSignal?.aborted) throw sessionSignal.reason;
       if (attempt < retries) {
-        const delay = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt) + Math.random() * 200;
+        const delay = backoff();
         attempt += 1;
+        cleanup();
         await wait(delay);
         continue;
       }
-      throw new SourceError(`Request failed: ${url}`, { cause: err });
+      if (ctrl.signal.aborted) throw ctrl.signal.reason;
+      // At-home URLs embed tokens. Fetch errors and their nested causes can
+      // repeat the URL, request headers, or even fragments of the response.
+      throw new SourceError('Network request failed. Check your connection and retry.');
     } finally {
-      clearTimeout(timer);
-      if (!bodyOwnsCleanup) joined.cleanup();
+      if (!bodyOwnsCleanup) cleanup();
     }
   }
 }
 
 // Convenience JSON wrapper that throws a typed error on non-2xx.
+export async function readJsonResponse(res, { signal, allowNoContent = false } = {}) {
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* preserve the HTTP status */ }
+    throw new SourceError(`HTTP ${res.status}`, { meta: { statusCode: res.status } });
+  }
+  if (allowNoContent && (res.status === 204 || res.status === 205)) return {};
+  try {
+    return await res.json();
+  } catch (err) {
+    if (signal?.aborted) throw signal.reason;
+    if (err?.name === 'AbortError' || err instanceof SourceError) throw err;
+    // Even a nested parser error can include a fragment of a private body.
+    // Drop the cause so logging or inspecting this error remains safe.
+    const message = err?.name === 'SyntaxError' ? 'Invalid JSON response.' : 'Could not read the response body.';
+    throw new SourceError(message);
+  }
+}
+
 export async function fetchJson(url, options = {}) {
   const res = await fetchWithBackoff(url, options);
-  if (!res.ok) {
-    throw new SourceError(`HTTP ${res.status} for ${url}`, { meta: { statusCode: res.status } });
-  }
-  return res.json();
+  return readJsonResponse(res, { signal: options.signal });
 }
